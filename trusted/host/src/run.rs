@@ -6,7 +6,7 @@
 //! share everything else.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -107,6 +107,79 @@ pub fn report(outcome: &Outcome) -> String {
 
 /// Creates the networks and containers, hands the accounts to the gateway, and brings the app
 /// up to date with the committed source.
+/// What Docker says about the gateway's container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Container {
+    Running,
+    /// Not running, with how to put that in a sentence about the container.
+    Stopped(String),
+    /// Docker did not answer, as it may not for a while after the computer has slept.
+    Unknown,
+}
+
+fn gateway_container(docker: &dyn Docker) -> Container {
+    let Ok(listing) = docker.run(&sandbox::list_containers(sandbox::GATEWAY), &[]) else {
+        return Container::Unknown;
+    };
+    match sandbox::state_in_listing(&listing, sandbox::GATEWAY) {
+        None => Container::Stopped("no longer exists".into()),
+        Some("running" | "restarting" | "paused") => Container::Running,
+        Some(state) => Container::Stopped(format!("is {state}")),
+    }
+}
+
+/// What to do about a request for the status that was not answered.
+#[derive(Debug, PartialEq, Eq)]
+enum Unanswered {
+    KeepTrying,
+    /// As before, and it has gone on for long enough to tell the user.
+    SayAndKeepTrying,
+    /// The gateway's container is not running: there is nothing to wait for.
+    GiveUp(String),
+}
+
+/// Keeps track of a time during which the gateway does not answer.
+///
+/// That happens without anything being wrong: when the computer wakes from sleep, Docker's
+/// virtual machine takes a while to answer, and requests that were under way hang. So
+/// supervision does not end because of time that has passed (which sleep distorts anyway),
+/// but only when Docker says that the gateway's container is not running.
+#[derive(Default)]
+struct Outage {
+    unanswered: u32,
+}
+
+impl Outage {
+    /// After this many requests in a row without an answer, Docker is asked for the first
+    /// time, and again after each further round of [`Outage::ASK_EVERY`].
+    const ASK_AFTER: u32 = 3;
+    const ASK_EVERY: u32 = 10;
+    /// After this many, the user is told (once per outage).
+    const SAY_AFTER: u32 = 20;
+
+    /// Another request was not answered. `container` asks Docker about the gateway.
+    fn another(&mut self, container: impl FnOnce() -> Container) -> Unanswered {
+        self.unanswered += 1;
+        let ask = self.unanswered >= Self::ASK_AFTER
+            && (self.unanswered - Self::ASK_AFTER).is_multiple_of(Self::ASK_EVERY);
+        if ask && let Container::Stopped(state) = container() {
+            return Unanswered::GiveUp(state);
+        }
+        if self.unanswered == Self::SAY_AFTER {
+            Unanswered::SayAndKeepTrying
+        } else {
+            Unanswered::KeepTrying
+        }
+    }
+
+    /// A request was answered. Returns whether the user had been told of an outage.
+    fn over(&mut self) -> bool {
+        let told = self.unanswered >= Self::SAY_AFTER;
+        self.unanswered = 0;
+        told
+    }
+}
+
 /// Makes sure, at the end of starting, that the app answers. `deploy` waits for a version
 /// that it starts itself, but when the committed version is the one from last time, the app
 /// was started only a moment ago and `deploy` returns at once. Whoever opens the app right
@@ -235,7 +308,7 @@ pub fn supervise(
         state_path,
     } = running;
     let mut warnings_seen = 0;
-    let mut last_contact = Instant::now();
+    let mut outage = Outage::default();
     loop {
         if frontend.stopping() {
             return Ok(());
@@ -243,11 +316,26 @@ pub fn supervise(
         std::thread::sleep(Duration::from_secs(1));
         let status = match control.status() {
             Ok(status) => {
-                last_contact = Instant::now();
+                if outage.over() {
+                    frontend.say("The gateway answers again.");
+                }
                 status
             }
-            Err(error) if last_contact.elapsed() > Duration::from_secs(30) => return Err(error),
-            Err(_) => continue,
+            Err(error) => match outage.another(|| gateway_container(docker)) {
+                Unanswered::KeepTrying => continue,
+                Unanswered::SayAndKeepTrying => {
+                    frontend.say(&format!(
+                        "The gateway does not answer ({error}). Still trying ..."
+                    ));
+                    continue;
+                }
+                Unanswered::GiveUp(state) => {
+                    return Err(format!(
+                        "The gateway has stopped (its container {state}), and the app cannot \
+                         work without it. Quit and start again."
+                    ));
+                }
+            },
         };
 
         let warnings = status["deletion_warnings"]
@@ -265,7 +353,12 @@ pub fn supervise(
         if status["pending_change_requests"].as_u64().unwrap_or(0) == 0 {
             continue;
         }
-        for request in control.pending_change_requests()? {
+        // From here on, a request to the gateway that fails is not the end either: what was
+        // not decided is still waiting at the next round, and the user is asked again.
+        let Ok(requests) = control.pending_change_requests() else {
+            continue;
+        };
+        for request in requests {
             let (Some(id), Some(kind), Some(text)) = (
                 request["id"].as_str(),
                 request["kind"].as_str(),
@@ -273,12 +366,18 @@ pub fn supervise(
             ) else {
                 continue;
             };
-            if !frontend.approve(kind, text)? {
-                control.decide(id, false)?;
+            let approved = frontend.approve(kind, text)?;
+            // Nothing is sent unless the gateway has recorded the approval.
+            if let Err(error) = control.decide(id, approved) {
+                frontend.say(&format!(
+                    "Not sent: the gateway could not be told of the decision ({error}).\n"
+                ));
+                break;
+            }
+            if !approved {
                 frontend.say("Not sent.\n");
                 continue;
             }
-            control.decide(id, true)?;
             run_agent(docker, control, config, id, kind, text, frontend);
             let healthy = || control.wait_until_app_is_healthy(Duration::from_secs(90));
             let message = match deploy::deploy(docker, layout, state, false, &healthy) {
@@ -354,6 +453,11 @@ mod tests {
     /// A stand-in for the gateway's control API with one change request waiting. Records
     /// every request line and body.
     fn gateway() -> (u16, Requests) {
+        gateway_that(true)
+    }
+
+    /// As [`gateway`]; if not `records_decisions`, it answers a decision with an error.
+    fn gateway_that(records_decisions: bool) -> (u16, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests: Requests = Arc::default();
@@ -396,8 +500,13 @@ mod tests {
                     request.to_string(),
                     serde_json::from_slice(&content).unwrap_or(Value::Null),
                 ));
+                let outcome = if request.ends_with("/decision") && !records_decisions {
+                    "500 Internal Server Error"
+                } else {
+                    "200 OK"
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    "HTTP/1.1 {outcome}\r\nContent-Type: application/json\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -456,11 +565,18 @@ mod tests {
     struct FakeDocker {
         calls: RefCell<Vec<String>>,
         inputs: RefCell<Vec<String>>,
+        /// What a listing of containers gives, if a test says so.
+        containers: RefCell<Option<Result<String, String>>>,
     }
 
     impl Docker for FakeDocker {
         fn run(&self, args: &[String], _env: &[(&str, &str)]) -> Result<String, String> {
             self.calls.borrow_mut().push(args.join(" "));
+            if args[0] == "ps"
+                && let Some(listing) = self.containers.borrow().clone()
+            {
+                return listing;
+            }
             Ok(TREE.to_string())
         }
 
@@ -517,6 +633,108 @@ mod tests {
             .filter(|(line, _)| line.starts_with("POST") && line.contains(part))
             .map(|(_, body)| body.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_gateway_that_does_not_answer_is_waited_for_while_its_container_runs() {
+        let asked = Cell::new(0);
+        let running = || {
+            asked.set(asked.get() + 1);
+            Container::Running
+        };
+        let mut outage = Outage::default();
+        // Ten minutes without an answer, and Docker itself not answering half of the time.
+        let mut said = 0;
+        for round in 1..=600 {
+            let verdict = if round % 2 == 0 {
+                outage.another(running)
+            } else {
+                outage.another(|| {
+                    asked.set(asked.get() + 1);
+                    Container::Unknown
+                })
+            };
+            match verdict {
+                Unanswered::KeepTrying => {}
+                Unanswered::SayAndKeepTrying => said += 1,
+                Unanswered::GiveUp(state) => panic!("gave up in round {round}: {state}"),
+            }
+        }
+        assert_eq!(said, 1);
+        // Docker is not asked every second.
+        assert_eq!(asked.get(), 60);
+        assert!(outage.over());
+        assert!(!outage.over());
+    }
+
+    #[test]
+    fn a_short_gap_is_not_mentioned_and_does_not_involve_docker() {
+        let mut outage = Outage::default();
+        for _ in 0..2 {
+            let verdict = outage.another(|| panic!("Docker is not asked yet"));
+            assert_eq!(verdict, Unanswered::KeepTrying);
+        }
+        assert!(!outage.over());
+        // The count starts afresh after an answer.
+        let verdict = outage.another(|| panic!("Docker is not asked yet"));
+        assert_eq!(verdict, Unanswered::KeepTrying);
+    }
+
+    #[test]
+    fn a_gateway_whose_container_has_stopped_is_given_up() {
+        let mut outage = Outage::default();
+        let stopped = || Container::Stopped("is exited".into());
+        assert_eq!(outage.another(stopped), Unanswered::KeepTrying);
+        assert_eq!(outage.another(stopped), Unanswered::KeepTrying);
+        assert_eq!(
+            outage.another(stopped),
+            Unanswered::GiveUp("is exited".into())
+        );
+    }
+
+    #[test]
+    fn docker_is_asked_about_the_gateway_by_name() {
+        let docker = FakeDocker::default();
+        for (listing, expected) in [
+            (Ok("triage-gateway running\n"), Container::Running),
+            (Ok("triage-gateway paused\n"), Container::Running),
+            (
+                Ok("triage-gateway exited\n"),
+                Container::Stopped("is exited".into()),
+            ),
+            (
+                Ok("triage-gateway-2 running\n"),
+                Container::Stopped("no longer exists".into()),
+            ),
+            (Ok(""), Container::Stopped("no longer exists".into())),
+            (
+                Err("Cannot connect to the Docker daemon"),
+                Container::Unknown,
+            ),
+        ] {
+            *docker.containers.borrow_mut() = Some(listing.map(String::from).map_err(String::from));
+            assert_eq!(gateway_container(&docker), expected, "{listing:?}");
+        }
+        assert!(docker.calls.borrow()[0].starts_with("ps --all --filter name=triage-gateway"));
+    }
+
+    #[test]
+    fn supervision_ends_when_the_gateway_is_gone_and_says_so() {
+        // Nothing listens on this port any more.
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let docker = FakeDocker::default();
+        *docker.containers.borrow_mut() = Some(Ok("triage-gateway exited\n".into()));
+        let frontend = Scripted::new(true);
+        let directory = tempfile::tempdir().unwrap();
+        let mut running = running(port, directory.path());
+
+        let error = supervise(&docker, &mut running, &frontend).unwrap_err();
+        assert!(error.contains("The gateway has stopped"), "{error}");
+        assert!(error.contains("is exited"), "{error}");
+        assert!(frontend.asked.borrow().is_empty());
     }
 
     #[test]
@@ -579,6 +797,27 @@ mod tests {
         );
         assert!(docker.calls.borrow().is_empty(), "no agent, no build");
         assert!(sent(&requests, "/coding/events").is_empty());
+    }
+
+    #[test]
+    fn an_approval_that_the_gateway_did_not_record_sends_nothing_and_does_not_end_it() {
+        let (port, requests) = gateway_that(false);
+        let directory = tempfile::tempdir().unwrap();
+        let docker = FakeDocker::default();
+        let frontend = Scripted::new(true);
+        supervise(&docker, &mut running(port, directory.path()), &frontend).unwrap();
+
+        assert_eq!(frontend.asked.borrow().len(), 1);
+        assert_eq!(
+            sent(&requests, "/change-requests/cr-7/decision"),
+            vec![json!({"approve": true})]
+        );
+        assert!(docker.calls.borrow().is_empty(), "no agent, no build");
+        let said = frontend.said.borrow().join("\n");
+        assert!(
+            said.contains("Not sent: the gateway could not be told"),
+            "{said}"
+        );
     }
 
     #[test]

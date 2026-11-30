@@ -383,9 +383,49 @@ pub fn remove(container: &str) -> DockerArgs {
     args(&["rm", "--force", container])
 }
 
+/// Lists the containers whose names contain `name`, running or not, one per line as
+/// `<name> <state>` (see [`state_in_listing`]).
+pub fn list_containers(name: &str) -> DockerArgs {
+    let filter = format!("name={name}");
+    args(&[
+        "ps",
+        "--all",
+        "--filter",
+        &filter,
+        "--format",
+        "{{.Names}} {{.State}}",
+    ])
+}
+
+/// The state of the container called exactly `name` in the output of [`list_containers`]
+/// (`running`, `exited`, ...), or `None` if there is no such container.
+pub fn state_in_listing<'a>(listing: &'a str, name: &str) -> Option<&'a str> {
+    listing.lines().find_map(|line| {
+        let (found, state) = line.trim().split_once(' ')?;
+        (found == name).then_some(state.trim())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_of_a_container_is_found_by_its_exact_name() {
+        assert_eq!(
+            list_containers(GATEWAY).join(" "),
+            "ps --all --filter name=triage-gateway --format {{.Names}} {{.State}}"
+        );
+        let listing = "triage-gateway-old exited\ntriage-gateway running\n";
+        assert_eq!(state_in_listing(listing, "triage-gateway"), Some("running"));
+        assert_eq!(
+            state_in_listing(listing, "triage-gateway-old"),
+            Some("exited")
+        );
+        assert_eq!(state_in_listing(listing, "triage"), None);
+        assert_eq!(state_in_listing("", "triage-gateway"), None);
+        assert_eq!(state_in_listing("garbage\n", "triage-gateway"), None);
+    }
 
     fn layout() -> Layout {
         Layout {

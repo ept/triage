@@ -76,23 +76,33 @@ pub struct Control {
     control_token: String,
     ui_token: String,
     agent: ureq::Agent,
+    /// For the status that is asked for every second: gives up sooner, so that one request
+    /// that hangs (as when the computer wakes from sleep) costs seconds and not half a minute.
+    poller: ureq::Agent,
 }
+
+/// How long a request for the status may take.
+const STATUS_PATIENCE: Duration = Duration::from_secs(5);
 
 impl Control {
     pub fn new(control_port: u16, ui_port: u16, control_token: &str, ui_token: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            // Never go through a proxy for loopback requests that carry secrets.
-            .proxy(None)
-            .build()
-            .into();
+        let agent = |limit: Duration| -> ureq::Agent {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(limit))
+                // Never go through a proxy for loopback requests that carry secrets.
+                .proxy(None)
+                .build()
+                .into()
+        };
+        let (agent, poller) = (agent(Duration::from_secs(30)), agent(STATUS_PATIENCE));
         Control {
             control_url: format!("http://127.0.0.1:{control_port}"),
             ui_url: format!("http://127.0.0.1:{ui_port}"),
             control_token: control_token.to_string(),
             ui_token: ui_token.to_string(),
             agent,
+            poller,
         }
     }
 
@@ -107,21 +117,28 @@ impl Control {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ControlError> {
+        self.call_with(&self.agent, method, path, body)
+    }
+
+    fn call_with(
+        &self,
+        agent: &ureq::Agent,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ControlError> {
         let url = format!("{}{path}", self.control_url);
         let authorization = format!("Bearer {}", self.control_token);
         let result = match (method, body) {
-            ("GET", _) => self
-                .agent
+            ("GET", _) => agent
                 .get(&url)
                 .header("Authorization", &authorization)
                 .call(),
-            ("PUT", Some(body)) => self
-                .agent
+            ("PUT", Some(body)) => agent
                 .put(&url)
                 .header("Authorization", &authorization)
                 .send_json(body),
-            ("POST", Some(body)) => self
-                .agent
+            ("POST", Some(body)) => agent
                 .post(&url)
                 .header("Authorization", &authorization)
                 .send_json(body),
@@ -145,7 +162,8 @@ impl Control {
     }
 
     pub fn status(&self) -> Result<Value, String> {
-        self.call("GET", "/control/v1/status", None)
+        self.call_with(&self.poller, "GET", "/control/v1/status", None)
+            .map_err(|error| error.to_string())
     }
 
     pub fn wait_until_ready(&self, limit: Duration) -> Result<(), String> {
