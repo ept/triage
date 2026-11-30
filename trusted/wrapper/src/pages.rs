@@ -95,15 +95,27 @@ pub fn approval_page(what: &str, text: &str) -> String {
 }
 
 /// The page that is shown while everything is starting, and when starting has failed.
-pub fn status_page(lines: &[String], error: Option<&str>) -> String {
+/// How far the wrapper has got, for the heading of the status page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Starting,
+    /// The app has been shown.
+    Running,
+    Stopping,
+}
+
+pub fn status_page(phase: Phase, lines: &[String], error: Option<&str>) -> String {
     let log = lines
         .iter()
         .map(|line| escape(line))
         .collect::<Vec<_>>()
         .join("\n");
-    let heading = match error {
-        Some(_) => "Email Triage could not be started",
-        None => "Starting Email Triage ...",
+    let heading = match (phase, error) {
+        (Phase::Stopping, _) => "Stopping Email Triage ...",
+        (Phase::Starting, Some(_)) => "Email Triage could not be started",
+        (Phase::Starting, None) => "Starting Email Triage ...",
+        (Phase::Running, Some(_)) => "Email Triage has stopped",
+        (Phase::Running, None) => "Email Triage is running",
     };
     let problem = match error {
         Some(error) => format!("<p class=\"error\">{}</p>\n", escape(error)),
@@ -175,7 +187,11 @@ mod tests {
     fn no_page_can_run_scripts_or_load_anything() {
         for page in [
             approval_page("a message", "text"),
-            status_page(&["one".into(), "<two>".into()], Some("it <failed>")),
+            status_page(
+                Phase::Starting,
+                &["one".into(), "<two>".into()],
+                Some("it <failed>"),
+            ),
             warning_page("<40> messages"),
         ] {
             assert!(page.contains("content=\"default-src 'none'; style-src 'unsafe-inline'\""));
@@ -208,11 +224,22 @@ mod tests {
 
     #[test]
     fn the_status_page_shows_progress_and_failure() {
-        let page = status_page(&["Starting the gateway ...".into()], None);
+        let page = status_page(Phase::Starting, &["Starting the gateway ...".into()], None);
         assert!(page.contains("<h1>Starting Email Triage ...</h1>"));
         assert!(page.contains("<pre>Starting the gateway ...</pre>"));
-        let page = status_page(&[], Some("the gateway image has not been built"));
+        let page = status_page(
+            Phase::Starting,
+            &[],
+            Some("the gateway image has not been built"),
+        );
         assert!(page.contains("could not be started"));
         assert!(page.contains("<p class=\"error\">the gateway image has not been built</p>"));
+
+        // Something that goes wrong later is not a failure to start.
+        let page = status_page(Phase::Running, &[], Some("The gateway has stopped"));
+        assert!(page.contains("<h1>Email Triage has stopped</h1>"));
+        assert!(!page.contains("could not be started"));
+        let page = status_page(Phase::Stopping, &["Stopping ...".into()], None);
+        assert!(page.contains("<h1>Stopping Email Triage ...</h1>"));
     }
 }

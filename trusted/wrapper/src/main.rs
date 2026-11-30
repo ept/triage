@@ -26,7 +26,7 @@ use triage_host::run::Frontend;
 use triage_host::{run, settings};
 use triage_wrapper::bridge::{Bridge, Request};
 use triage_wrapper::checked::{self, Subject};
-use triage_wrapper::pages::{self, Decision};
+use triage_wrapper::pages::{self, Decision, Phase};
 use triage_wrapper::proxy::Proxy;
 use triage_wrapper::view;
 use wry::{WebView, WebViewBuilder};
@@ -249,11 +249,13 @@ struct Windows {
     questions: HashMap<WindowId, (Pane, mpsc::Sender<bool>)>,
     warnings: HashMap<WindowId, Pane>,
     quitting: bool,
+    /// Whether the app has been shown, for the wording when something goes wrong.
+    phase: Phase,
 }
 
 impl Windows {
     fn show_status(&mut self, target: &EventLoopWindowTarget<Message>) {
-        let html = pages::status_page(&self.log, self.error.as_deref());
+        let html = pages::status_page(self.phase, &self.log, self.error.as_deref());
         match &self.status {
             Some(pane) => {
                 pane.webview.load_html(&html).ok();
@@ -300,9 +302,12 @@ impl Windows {
                 if self.quitting {
                     return false;
                 }
-                if let Err(error) = self.show_app(target, &url, ui_port) {
-                    self.error = Some(error);
-                    self.show_status(target);
+                match self.show_app(target, &url, ui_port) {
+                    Ok(()) => self.phase = Phase::Running,
+                    Err(error) => {
+                        self.error = Some(error);
+                        self.show_status(target);
+                    }
                 }
             }
             Message::Confined(result) => {
@@ -388,7 +393,7 @@ impl Windows {
         if let Some(pane) = &self.status {
             self.log.push("Stopping ...".into());
             pane.webview
-                .load_html(&pages::status_page(&self.log, None))
+                .load_html(&pages::status_page(Phase::Stopping, &self.log, None))
                 .ok();
         }
         let (wake, done) = (self.wake.clone(), self.done.clone());
@@ -455,6 +460,7 @@ fn main() {
         questions: HashMap::new(),
         warnings: HashMap::new(),
         quitting: false,
+        phase: Phase::Starting,
     };
     let mut started = false;
 
