@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from conftest import Session
-from playwright.sync_api import expect
+from playwright.sync_api import Route, expect
 from stub_server import WEB_DIR
 
 
@@ -210,6 +210,11 @@ def test_message_viewer(ui: Session) -> None:
     expect(viewer.locator(".message-body > .message-text")).to_contain_text(
         "please find the figures"
     )
+    # In a browser, an address in the text is text.
+    expect(viewer.locator(".message-body > .message-text")).to_contain_text(
+        "The report is at https://example.com/report."
+    )
+    expect(viewer.locator(".message-text a")).to_have_count(0)
     quoted = viewer.locator("details", has_text="Show quoted text")
     expect(quoted.locator(".message-text")).to_be_hidden()
     quoted.locator("summary").click()
@@ -241,6 +246,60 @@ def test_message_viewer(ui: Session) -> None:
     expect(viewer.get_by_role("button", name="Formatted")).to_have_count(0)
     viewer.get_by_role("button", name="Close message").click()
     expect(viewer).to_be_hidden()
+    ui.assert_clean()
+
+
+def test_in_the_wrapper_links_in_emails_ask_for_a_window(ui: Session) -> None:
+    """The wrapper stops the window and asks the user; here the browser's window stands for it."""
+    ui.as_in_the_wrapper()
+    elsewhere: list[str] = []
+
+    def answer(route: Route) -> None:
+        elsewhere.append(route.request.url)
+        route.fulfill(status=200, content_type="text/plain", body="elsewhere")
+
+    ui.page.context.route("https://example.com/**", answer)
+    page = ui.open("#chat/1")
+    page.locator(".item-assistant button.handle", has_text="[m1]").click()
+    viewer = page.locator("#viewer")
+
+    # Plain text: the address is a link, and the full stop after it is not part of it.
+    body = viewer.locator(".message-body > .message-text")
+    expect(body).to_have_text(
+        "Hello Robin,\n\nplease find the figures attached.\n"
+        "The report is at https://example.com/report.\n"
+    )
+    link = body.locator("a")
+    expect(link).to_have_count(1)
+    expect(link).to_have_text("https://example.com/report")
+    assert link.get_attribute("href") == "https://example.com/report"
+    assert link.get_attribute("target") == "_blank"
+    assert link.get_attribute("rel") == "noopener noreferrer"
+    assert elsewhere == [], "nothing is requested before a click"
+    with page.expect_popup() as popup:
+        link.click()
+    popup.value.wait_for_load_state()
+    assert popup.value.url == "https://example.com/report"
+    assert popup.value.evaluate("window.opener") is None
+    popup.value.close()
+
+    # Formatted: the frame may ask for a window, and still do nothing else.
+    viewer.get_by_role("button", name="Formatted").click()
+    frame = viewer.locator("iframe.message-frame")
+    assert frame.get_attribute("sandbox") == "allow-popups"
+    assert frame.get_attribute("src") is None
+    with page.expect_popup() as popup:
+        page.frame_locator("iframe.message-frame").get_by_role("link", name="The report").click()
+    popup.value.wait_for_load_state()
+    assert popup.value.url == "https://example.com/report"
+    popup.value.close()
+
+    # The app itself went nowhere, and the message is still shown.
+    assert elsewhere == ["https://example.com/report"] * 2
+    assert page.url.endswith("#chat/1")
+    expect(page.frame_locator("iframe.message-frame").locator("body")).to_contain_text(
+        "please find the figures attached"
+    )
     ui.assert_clean()
 
 

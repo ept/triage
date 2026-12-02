@@ -6,6 +6,7 @@ link, and even an email whose HTML was not sanitised at all stays confined to it
 
 from __future__ import annotations
 
+import pytest
 from conftest import Session
 from playwright.sync_api import Page, expect
 from stub_server import HOSTILE
@@ -115,9 +116,12 @@ def test_hostile_text_is_shown_as_text_everywhere(hostile_ui: Session) -> None:
     assert "502" in ui.console_errors[0]
 
 
-def test_an_unsanitised_email_is_confined_to_its_frame(hostile_ui: Session) -> None:
+@pytest.mark.parametrize("wrapper", [False, True], ids=["browser", "wrapper"])
+def test_an_unsanitised_email_is_confined_to_its_frame(hostile_ui: Session, wrapper: bool) -> None:
     """Defence in depth: the frame must hold even if the backend's sanitiser failed entirely."""
     ui = hostile_ui
+    if wrapper:
+        ui.as_in_the_wrapper()
     page = ui.open("#chat/1")
     page.locator(".item-assistant button.handle").first.click()
     page.locator("#viewer").get_by_role("button", name="Formatted").click()
@@ -130,12 +134,47 @@ def test_an_unsanitised_email_is_confined_to_its_frame(hostile_ui: Session) -> N
     assert ui.unexpected_requests() == [], "the email made the browser request something"
     assert page.url.endswith("#chat/1"), "the email navigated the page"
     expect(frame.locator("body")).to_contain_text("Unsanitised on purpose.")
-    assert page.locator("iframe.message-frame").get_attribute("sandbox") == ""
+    # In the wrapper, the frame may ask for a window, which is how a link is opened there.
+    expected = "allow-popups" if wrapper else ""
+    assert page.locator("iframe.message-frame").get_attribute("sandbox") == expected
 
     # Clicking links inside the frame does nothing: neither the page nor the frame goes anywhere.
+    # (Neither of these is one that the sanitiser would have made, which ask for a new window.)
+    windows = len(page.context.pages)
     for link in (frame.locator("a").first, frame.locator("#stay")):
         link.click(force=True, no_wait_after=True)
     page.wait_for_timeout(500)
     expect(frame.locator("body")).to_contain_text("Unsanitised on purpose.")
     assert page.url.endswith("#chat/1")
     assert ui.unexpected_requests() == []
+    assert len(page.context.pages) == windows
+
+
+def test_in_the_wrapper_hostile_text_gains_nothing_but_links_to_web_addresses(
+    hostile_ui: Session,
+) -> None:
+    ui = hostile_ui
+    ui.as_in_the_wrapper()
+    page = ui.open("#chat/1")
+    page.locator(".item-assistant button.handle").first.click()
+    viewer = page.locator("#viewer")
+    expect(viewer.locator(".message-body > .message-text")).to_contain_text("<script>")
+
+    # The addresses in the text of the email are links now, and nothing else is.
+    links = viewer.locator(".message-text a")
+    assert links.count() > 0
+    for index in range(links.count()):
+        link = links.nth(index)
+        href = link.get_attribute("href") or ""
+        assert href.startswith(("https://evil.example/", "https://example.com/")), href
+        assert link.text_content() == href, "a link shows its own address"
+        assert link.get_attribute("target") == "_blank"
+        assert link.get_attribute("rel") == "noopener noreferrer"
+        assert link.locator("*").count() == 0
+    assert page.locator("a:not(.conversation):not(.message-text a)").count() == 0
+    assert page.locator(INJECTED.replace("a:not(.conversation), ", "")).count() == 0
+    # Being a link loads nothing.
+    page.wait_for_timeout(500)
+    assert not ui.pwned()
+    assert ui.unexpected_requests() == []
+    assert ui.policy_violations() == []

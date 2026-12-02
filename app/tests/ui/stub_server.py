@@ -244,7 +244,10 @@ class StubBackend:
             "date": TIME,
             "flags": [] if card["unread"] else ["\\Seen"],
             "text": {
-                "body": self.t("Hello Robin,\n\nplease find the figures attached.\n"),
+                "body": self.t(
+                    "Hello Robin,\n\nplease find the figures attached.\n"
+                    "The report is at https://example.com/report.\n"
+                ),
                 "signature": self.t("Alex Sample\nExample Corp"),
                 "quoted": self.t("On Monday Robin wrote:\n> Could you send the figures?"),
             },

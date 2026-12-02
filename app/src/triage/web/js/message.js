@@ -3,19 +3,25 @@
 import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
 import { formatAddresses, formatSize, formatTime, shortSender } from "./format.js";
+import { linkify, wrapperOpensLinks } from "./links.js";
 import { showError } from "./shared.js";
 
 // Prepended to an email's HTML before it is put into its frame. The HTML has been sanitised by
 // the backend, and the frame cannot run scripts; this policy is a third line of defence, which
 // stops the frame from loading anything at all except images that are embedded in the message.
-// Links cannot be clicked: following one would only replace the message with a page that the
-// frame is not allowed to show. (Opening links is left to the wrapper app.)
 const FRAME_POLICY =
   '<!doctype html><meta charset="utf-8">' +
   '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; ' +
   "img-src data:; style-src 'unsafe-inline'\">" +
-  '<meta name="referrer" content="no-referrer">' +
-  "<style>a { pointer-events: none !important; }</style>";
+  '<meta name="referrer" content="no-referrer">';
+// In an ordinary browser, links cannot be clicked: following one would only replace the message
+// with a page that the frame is not allowed to show.
+const LINKS_DEAD = "<style>a, area { pointer-events: none !important; }</style>";
+// In the wrapper app, the links that the sanitiser has marked to open in a new window can be
+// clicked. The frame is allowed to ask for a window (and nothing else); the wrapper never opens
+// one, but asks the user whether to open the address in their browser (see `links.js`).
+const LINKS_ASK =
+  '<style>a:not([target="_blank"]), area { pointer-events: none !important; }</style>';
 
 /** A compact summary of a message; pressing it opens the viewer. */
 export function messageCard(card) {
@@ -58,11 +64,23 @@ function metaRow(label, value) {
     el("span", { class: "meta-value", text: value }));
 }
 
+/**
+ * Text of an email. In the wrapper app, the web addresses in it are links (which the wrapper
+ * asks about before it opens them); elsewhere it is all text.
+ */
+function messageText(text) {
+  if (!wrapperOpensLinks()) return el("div", { class: "message-text", text });
+  return el("div", { class: "message-text" }, linkify(text).map((part) =>
+    part.type === "link"
+      ? el("a", { href: part.url, target: "_blank", rel: "noopener noreferrer", text: part.url })
+      : part.text));
+}
+
 function collapsed(label, text) {
   if (!text || !text.trim()) return null;
   return el("details", { class: "collapsed" },
     el("summary", { text: label }),
-    el("div", { class: "message-text", text }));
+    messageText(text));
 }
 
 function textView(message) {
@@ -70,17 +88,18 @@ function textView(message) {
   return el(
     "div",
     { class: "message-body", dataset: { view: "text" } },
-    el("div", { class: "message-text", text: text.body || "(This message has no text.)" }),
+    messageText(text.body || "(This message has no text.)"),
     collapsed("Show signature", text.signature),
     collapsed("Show quoted text", text.quoted),
   );
 }
 
 /**
- * The HTML view. The message's HTML is only ever displayed inside a frame with an empty
- * `sandbox` attribute: no scripts, no access to this page, no pop-ups, no navigation of this
- * page. It is fetched by this page and handed to the frame as `srcdoc`, because the policy that
- * the gateway attaches to every response forbids framing a response directly.
+ * The HTML view. The message's HTML is only ever displayed inside a sandboxed frame: no
+ * scripts, no access to this page, no navigation of this page; and no pop-ups, except in the
+ * wrapper app, where asking for one is how a link gets opened (see `links.js`). It is fetched by
+ * this page and handed to the frame as `srcdoc`, because the policy that the gateway attaches
+ * to every response forbids framing a response directly.
  */
 function htmlView(message) {
   const container = el("div", { class: "message-body", dataset: { view: "html" } });
@@ -91,16 +110,17 @@ function htmlView(message) {
       text: `${count} remote image${count === 1 ? " was" : "s were"} blocked.`,
     }));
   }
+  const asks = wrapperOpensLinks();
   const frame = el("iframe", {
     class: "message-frame",
-    sandbox: true,
+    sandbox: asks ? "allow-popups" : true,
     title: "Message content",
     referrerpolicy: "no-referrer",
   });
   container.append(frame);
   api.messageHtml(message.key).then(
     (html) => {
-      frame.srcdoc = FRAME_POLICY + html;
+      frame.srcdoc = FRAME_POLICY + (asks ? LINKS_ASK : LINKS_DEAD) + html;
     },
     (error) => {
       frame.replaceWith(el("p", { class: "error-text", text: error.message }));

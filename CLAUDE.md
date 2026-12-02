@@ -53,6 +53,11 @@ Uncommitted changes are never deployed.
   Remote content is never loaded, whether it comes from an email or from model output.
 * Output of the coding agent (you) shown in the app is untrusted text, and is not put into the
   local LLM's context.
+* The app never opens a link to another site itself. The wrapper app announces itself to pages
+  as `window.emailTriageWrapper.opensLinks === true`. There, a link in an email is an ordinary
+  `<a target="_blank">` (asking for a new window is the request); the wrapper stops it, shows
+  the user the address, and opens it in their browser if they agree. Without the announcement
+  (an ordinary browser, or an older wrapper), such links stay dead. See `web/js/links.js`.
 
 ## Commands
 

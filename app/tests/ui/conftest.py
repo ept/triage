@@ -40,6 +40,13 @@ def browser() -> Iterator[Browser]:
         chromium.close()
 
 
+# What the wrapper app defines in every page before the page's own scripts run.
+WRAPPER_ANNOUNCEMENT = (
+    "Object.defineProperty(window, 'emailTriageWrapper',"
+    " { value: Object.freeze({ opensLinks: true }) });"
+)
+
+
 @dataclass
 class Session:
     """A page showing the interface, the backend behind it, and what went wrong on the page."""
@@ -53,6 +60,10 @@ class Session:
         self.page.goto(f"{self.url}/{fragment}")
         self.page.wait_for_selector("#status-body .llm")
         return self.page
+
+    def as_in_the_wrapper(self) -> None:
+        """Makes pages that are opened from now on believe that the wrapper app shows them."""
+        self.page.add_init_script(WRAPPER_ANNOUNCEMENT)
 
     def policy_violations(self) -> list[str]:
         return list(self.page.evaluate("window.__violations || []"))
