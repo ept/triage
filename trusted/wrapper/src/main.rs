@@ -3,7 +3,8 @@
 //! Opens a window that shows the app's web interface and nothing else (see `view.rs`), starts
 //! the sandboxes like `triage up` does, and asks in a window of its own before any message goes
 //! to the coding agent, and before a link from the app is opened in the system's browser (see
-//! `links.rs`). Quitting stops the sandboxes.
+//! `links.rs`). The mail accounts are set up in another window of its own (`accounts.rs`).
+//! Quitting stops the sandboxes.
 //!
 //! This is part of the trusted base: build it from a fresh clone of the repository at a commit
 //! you have reviewed (see README.md). `email-triage --self-test` checks on this machine that
@@ -24,7 +25,8 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tao::window::{Window, WindowBuilder, WindowId};
 use triage_host::docker::Cli as DockerCli;
 use triage_host::run::Frontend;
-use triage_host::{run, settings};
+use triage_host::{run, secrets, settings};
+use triage_wrapper::accounts;
 use triage_wrapper::bridge::{Bridge, Request};
 use triage_wrapper::checked::{self, Subject};
 use triage_wrapper::links::{self, Asking, Link};
@@ -50,6 +52,14 @@ enum Message {
     Leaving(String),
     /// The user chose an answer in the window with this id (an approval, or a link).
     Decided(WindowId, Decision),
+    /// The user wants the window with the mail accounts (from the menu).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ShowAccounts,
+    /// The user followed a link or sent a form of the accounts pages, in the window with
+    /// this id.
+    Accounts(WindowId, String),
+    /// The page that answers what the user did in the accounts window.
+    AccountsPage(String),
     /// The user wants to quit (from the menu, which only macOS has).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Quit,
@@ -109,6 +119,8 @@ fn open_own(
         view::own_page(html, move |url| {
             if let Some(decision) = pages::decision_from_url(url) {
                 wake.send_event(Message::Decided(id, decision)).ok();
+            } else if url.starts_with("accounts:") {
+                wake.send_event(Message::Accounts(id, url.to_string())).ok();
             }
         })
     })
@@ -197,13 +209,20 @@ fn menu_bar(wake: EventLoopProxy<Message>) -> Option<muda::Menu> {
 
     let menu = Menu::new();
     let app = Submenu::new(NAME, true);
+    let accounts = MenuItem::with_id(
+        "accounts",
+        "Mail Accounts ...",
+        true,
+        Some(Accelerator::new(Modifiers::META, Code::Comma)),
+    );
     let quit = MenuItem::with_id(
         "quit",
         format!("Quit {NAME}"),
         true,
         Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
     );
-    app.append(&quit).ok()?;
+    app.append_items(&[&accounts, &PredefinedMenuItem::separator(), &quit])
+        .ok()?;
     let edit = Submenu::new("Edit", true);
     edit.append_items(&[
         &PredefinedMenuItem::undo(None),
@@ -230,6 +249,8 @@ fn menu_bar(wake: EventLoopProxy<Message>) -> Option<muda::Menu> {
             wake.send_event(Message::Quit).ok();
         } else if event.id() == "reload" {
             wake.send_event(Message::Reload).ok();
+        } else if event.id() == "accounts" {
+            wake.send_event(Message::ShowAccounts).ok();
         }
     }));
     Some(menu)
@@ -257,6 +278,8 @@ struct Windows {
     /// opened (a window without one only says why a link was not opened).
     link: Option<(Pane, Option<Link>)>,
     asking: Asking,
+    /// The window with the mail accounts, if it is open.
+    accounts: Option<Pane>,
     quitting: bool,
     /// Whether the app has been shown, for the wording when something goes wrong.
     phase: Phase,
@@ -303,6 +326,21 @@ impl Windows {
                 }
             }
             Message::Leaving(url) => self.ask_about_link(target, &url),
+            Message::ShowAccounts => self.show_accounts(target),
+            Message::Accounts(from, url) => {
+                let window = |pane: &Option<Pane>| pane.as_ref().map(|pane| pane.window.id());
+                if window(&self.accounts) == Some(from) {
+                    self.accounts_request(url);
+                } else if window(&self.status) == Some(from) && url == accounts::LIST {
+                    // The only thing that another page can do: open the window.
+                    self.show_accounts(target);
+                }
+            }
+            Message::AccountsPage(html) => {
+                if let Some(pane) = &self.accounts {
+                    pane.webview.load_html(&html).ok();
+                }
+            }
             Message::Decided(id, decision) => {
                 if let Some((_pane, answer)) = self.questions.remove(&id) {
                     answer.send(decision == Decision::Send).ok();
@@ -364,6 +402,45 @@ impl Windows {
             Message::Stopped => return true,
         }
         false
+    }
+
+    /// Opens the window with the mail accounts, or brings it to the front.
+    fn show_accounts(&mut self, target: &EventLoopWindowTarget<Message>) {
+        if self.quitting {
+            return;
+        }
+        if let Some(pane) = &self.accounts {
+            pane.window.set_focus();
+            return;
+        }
+        let html = accounts::waiting_page();
+        if let Ok(pane) = open_own(target, "Mail accounts", (760.0, 640.0), html, &self.wake) {
+            pane.window.set_focus();
+            self.accounts = Some(pane);
+            self.accounts_request(accounts::LIST.to_string());
+        }
+    }
+
+    /// Does what the user asked for in the accounts window, away from the window thread
+    /// (the keychain may ask the user, and the gateway may take its time), and shows the
+    /// page that answers it.
+    fn accounts_request(&self, url: String) {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _one = ONE_AT_A_TIME.lock();
+            let answer = settings::data_dir().and_then(|data| {
+                let store = secrets::open()?;
+                Ok(accounts::respond(&data, store.as_ref(), &url))
+            });
+            let html = match answer {
+                Ok(Some(html)) => html,
+                // Not an address of the accounts pages: nothing happens.
+                Ok(None) => return,
+                Err(error) => accounts::failure_page(&error),
+            };
+            wake.send_event(Message::AccountsPage(html)).ok();
+        });
     }
 
     fn link_window(&self) -> Option<WindowId> {
@@ -463,6 +540,7 @@ impl Windows {
         self.questions.clear();
         self.warnings.clear();
         self.link = None;
+        self.accounts = None;
         self.app = None;
         if let Some(pane) = &self.status {
             self.log.push("Stopping ...".into());
@@ -497,6 +575,8 @@ impl Windows {
         } else if self.link_window() == Some(id) {
             self.link = None;
             self.asking.answered(Instant::now());
+        } else if self.accounts.as_ref().map(|pane| pane.window.id()) == Some(id) {
+            self.accounts = None;
         } else {
             // Closing a question without answering it means no.
             self.questions.remove(&id);
@@ -538,6 +618,7 @@ fn main() {
         warnings: HashMap::new(),
         link: None,
         asking: Asking::default(),
+        accounts: None,
         quitting: false,
         phase: Phase::Starting,
     };

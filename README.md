@@ -52,7 +52,7 @@ This is an early version. What exists, and how far it has been tested:
 | Host tool `triage`           | Implemented; its logic is unit-tested and it builds on macOS, but `triage up` has **not yet been run against Docker** |
 | Container images             | **Not yet built with Docker.** The build steps of all three Dockerfiles have been replayed inside the real base images without Docker (except the Rust installation in the coding sandbox image), and the resulting gateway and app start and talk to each other |
 | LLM sandbox profile          | Written, **not yet tested on macOS**                                   |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking) has been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, and opening a link |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking) and the window for the mail accounts have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, and the accounts window |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
 
@@ -113,7 +113,7 @@ triage account add
 
 Credentials are stored in your macOS Keychain and handed to the gateway when it starts. They are
 never visible inside the email sandbox or the coding sandbox. For Gmail, use an app password for
-now.
+now. (The wrapper app has a window for this as well: see "The wrapper app" below.)
 
 ### 4. Start the local model
 
@@ -221,6 +221,13 @@ The wrapper app
   (`triage up`) links in emails stay dead. Text written by the model never contains links.
 * Before a message goes to the coding agent, a window of the wrapper's own shows its exact text
   and asks. Closing that window, or quitting, means no.
+* Mail accounts are added, changed and removed in a window of the wrapper's own: "Mail
+  Accounts ..." in the application menu (Cmd-,), or the link under the progress while it starts.
+  It does what `triage account` does, with the same checks, and a change takes effect at once
+  if the gateway is running. A stored password is never shown again; to change an account
+  without changing its password, leave the password empty. The pages of this window run no
+  scripts: a form is read by the wrapper from the address that the page tries to go to, and
+  nothing is loaded. The app's window cannot reach them.
 * Quitting (closing the main window, or Cmd-Q) stops and removes the containers.
 * Cmd-R loads the app's window afresh.
 
@@ -266,7 +273,7 @@ What the self-test cannot see is a name lookup (DNS): it would not notice if the
 looked up the name of another machine without connecting to it.
 
 The first start asks for access to the Keychain entries that `triage` created, because it is a
-different program. Setting things up (`triage init`, `triage account add`, `triage secret`,
+different program. The rest of setting things up (`triage init`, `triage secret`,
 `triage build-gateway`) and `triage coding-login` still happen on the command line, and the
 local model is still started by hand. If the coding sandbox image has to be built, that happens
 during the first start without visible progress, and takes several minutes.

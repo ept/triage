@@ -1,5 +1,6 @@
 //! The wrapper app's parts that do not need a window, so that they can be tested without one.
 
+pub mod accounts;
 pub mod bridge;
 pub mod checked;
 pub mod links;

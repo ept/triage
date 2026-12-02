@@ -7,8 +7,9 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use serde_json::{Value, json};
-use triage_host::control::{self, Applied, Control};
+use serde_json::Value;
+use triage_host::accounts::{self, Entry};
+use triage_host::control::Control;
 use triage_host::docker::{Cli as DockerCli, Docker};
 use triage_host::run::{self, Frontend, describe_kind, down, load_accounts, load_config};
 use triage_host::sandbox::{self, Grant};
@@ -130,29 +131,10 @@ fn prompt(question: &str, default: Option<&str>) -> Result<String, String> {
     })
 }
 
-/// Stores the account list in the Keychain and, if the gateway is running, hands it over at
-/// once. A list that the running gateway rejects is not stored.
-fn save_accounts(store: &dyn SecretStore, accounts: &[Value]) -> Result<(), String> {
-    let list = json!({"accounts": accounts});
-    let data = settings::data_dir()?;
-    let config: Option<HostConfig> = settings::read(&data.join("host.json"))?;
-    let session: Option<Session> = settings::read(&data.join("session.json"))?;
-    let applied = match &config {
-        Some(config) => control::apply_accounts(config, session.as_ref(), &list)
-            .map_err(|reason| format!("the gateway does not accept this: {reason}. Not saved."))?,
-        None => Applied::AtNextStart,
-    };
-    store.set(secrets::ACCOUNTS, &list.to_string())?;
-    match applied {
-        Applied::Now => println!(
-            "Saved, and handed to the running gateway: the app picks the change up by itself."
-        ),
-        Applied::AtNextStart => println!("Saved. It takes effect at the next `triage up`."),
-        Applied::NotNow(reason) => println!(
-            "Saved, but the running gateway could not be updated ({reason}). \
-             It takes effect at the next `triage up`."
-        ),
-    }
+/// Stores the account list (see [`accounts::save`]) and says what became of it.
+fn save_accounts(store: &dyn SecretStore, list: &[Value]) -> Result<(), String> {
+    let applied = accounts::save(&settings::data_dir()?, store, list)?;
+    println!("{}", accounts::outcome(&applied));
     Ok(())
 }
 
@@ -314,10 +296,10 @@ fn run(command: Command) -> Result<(), String> {
 
 fn account(command: AccountCommand) -> Result<(), String> {
     let store = secrets::open()?;
-    let mut accounts = load_accounts(store.as_ref())?;
+    let mut list = load_accounts(store.as_ref())?;
     match command {
         AccountCommand::List => {
-            for account in &accounts {
+            for account in &list {
                 println!(
                     "{}\t{}\t{}:{}",
                     account["id"].as_str().unwrap_or("?"),
@@ -329,8 +311,8 @@ fn account(command: AccountCommand) -> Result<(), String> {
             Ok(())
         }
         AccountCommand::Remove { id } => {
-            accounts.retain(|a| a["id"] != id.as_str());
-            save_accounts(store.as_ref(), &accounts)
+            accounts::remove(&mut list, &id);
+            save_accounts(store.as_ref(), &list)
         }
         AccountCommand::Add => {
             println!("IMAP account (password login; OAuth is not available in this tool yet).");
@@ -338,31 +320,29 @@ fn account(command: AccountCommand) -> Result<(), String> {
             let address = prompt("Email address", None)?;
             let display_name = prompt("Your name, as it should appear in drafts", Some(""))?;
             let host = prompt("IMAP server", None)?;
-            let port: u16 = prompt("Port", Some("993"))?
-                .parse()
-                .map_err(|_| "not a port number".to_string())?;
-            let security = if port == 143 { "starttls" } else { "tls" };
+            let port = prompt("Port", Some("993"))?;
+            let security = if port == "143" { "starttls" } else { "tls" };
             let security = prompt("Security (tls or starttls)", Some(security))?;
-            if security != "tls" && security != "starttls" {
-                return Err("security must be tls or starttls".into());
-            }
             let username = prompt("User name", Some(&address))?;
             let password = rpassword::prompt_password("Password (or app password): ")
                 .map_err(|e| format!("could not read from the terminal: {e}"))?;
             if password.is_empty() {
                 return Err("no password entered".into());
             }
-            let mut account = json!({
-                "id": id, "address": address, "host": host, "port": port,
-                "security": security, "username": username,
-                "auth": {"type": "password", "password": password},
-            });
-            if !display_name.is_empty() {
-                account["display_name"] = json!(display_name);
-            }
-            accounts.retain(|a| a["id"] != id.as_str());
-            accounts.push(account);
-            save_accounts(store.as_ref(), &accounts)
+            let entry = Entry {
+                id,
+                address,
+                display_name,
+                host,
+                port,
+                security,
+                username,
+                password,
+            };
+            // An account of the same name is replaced as a whole, as before.
+            let account = accounts::build(&entry, None)?;
+            accounts::put(&mut list, account);
+            save_accounts(store.as_ref(), &list)
         }
     }
 }

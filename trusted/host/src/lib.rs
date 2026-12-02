@@ -2,6 +2,7 @@
 //! user for approval, and running the coding agent. `triage` (see `main.rs`) is its command
 //! line; the wrapper app will be built on the same library.
 
+pub mod accounts;
 pub mod agent;
 pub mod control;
 pub mod deploy;

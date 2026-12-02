@@ -1,6 +1,6 @@
 //! The wrapper's own pages: what it shows while starting, the window in which the user
 //! approves or refuses a message to the coding agent, and the one that asks before a link is
-//! opened in the browser.
+//! opened in the browser. (The pages for the mail accounts are in `accounts.rs`.)
 //!
 //! These pages are built here, from fixed markup and escaped text, and are shown in web views
 //! of their own in which JavaScript is switched off. Nothing in them comes from the app's web
@@ -68,7 +68,7 @@ a.button.default { background: Highlight; color: HighlightText; border-color: Hi
 .error { color: #c0392b; font-weight: 600; }
 ";
 
-fn page(title: &str, body: &str) -> String {
+pub(crate) fn page(title: &str, body: &str) -> String {
     // No scripts and nothing from anywhere else, whatever the body contains.
     format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
@@ -187,9 +187,14 @@ pub fn status_page(phase: Phase, lines: &[String], error: Option<&str>) -> Strin
         Some(error) => format!("<p class=\"error\">{}</p>\n", escape(error)),
         None => String::new(),
     };
+    // The accounts can be changed while nothing runs: a wrong password may be why.
+    let accounts = match phase {
+        Phase::Stopping => "",
+        _ => "\n<p><a href=\"accounts:list\">Mail accounts ...</a></p>",
+    };
     page(
         heading,
-        &format!("<h1>{heading}</h1>\n{problem}<pre>{log}</pre>"),
+        &format!("<h1>{heading}</h1>\n{problem}<pre>{log}</pre>{accounts}"),
     )
 }
 
@@ -269,6 +274,7 @@ mod tests {
             assert_eq!(
                 page.matches("href=").count(),
                 page.matches("href=\"decision:").count()
+                    + page.matches("href=\"accounts:list\"").count()
             );
             assert!(
                 !page.contains("<two>") && !page.contains("<failed>") && !page.contains("<40>")
@@ -360,7 +366,9 @@ mod tests {
         let page = status_page(Phase::Running, &[], Some("The gateway has stopped"));
         assert!(page.contains("<h1>Email Triage has stopped</h1>"));
         assert!(!page.contains("could not be started"));
+        assert!(page.contains("<a href=\"accounts:list\">"));
         let page = status_page(Phase::Stopping, &["Stopping ...".into()], None);
         assert!(page.contains("<h1>Stopping Email Triage ...</h1>"));
+        assert!(!page.contains("<a "));
     }
 }
