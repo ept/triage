@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from triage.server import App
+from triage.server import KEEP_ALIVE_SECONDS, App
 from triage.testing.fake_gateway import FakeGateway
 from triage.testing.fake_llm import Call, ScriptedLlm
 from triage.testing.samples import ALEX, KIM, make_message
@@ -97,6 +97,12 @@ def test_health_status_and_static_files(setup: Setup) -> None:
     missing = setup.http.get("/api/nope")
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "not_found"
+
+
+def test_the_app_keeps_idle_connections_longer_than_the_relay_does() -> None:
+    # The gateway's relay gives up an unused connection after 90 seconds (its HTTP client's
+    # setting). If the app closed it first, a request sent at that moment would be lost.
+    assert KEEP_ALIVE_SECONDS > 90
 
 
 def test_llm_unavailable_is_reported(setup: Setup) -> None:

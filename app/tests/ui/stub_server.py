@@ -69,11 +69,12 @@ TIME = "2026-11-25T09:30:00+00:00"
 
 @dataclass
 class Failure:
-    """Makes the next request to a path fail."""
+    """Makes the next request (or the next few) to a path fail."""
 
     status: int
     code: str
     message: str
+    times: int = 1
 
 
 @dataclass
@@ -403,8 +404,20 @@ class StubBackend:
         with self._lock:
             return [p.split("?")[0] for _, p, _ in self.requests]
 
-    def fail_next(self, method: str, path: str, status: int, code: str, message: str) -> None:
-        self.failures[(method, path)] = Failure(status, code, message)
+    def fail_next(
+        self, method: str, path: str, status: int, code: str, message: str, *, times: int = 1
+    ) -> None:
+        with self._lock:
+            self.failures[(method, path)] = Failure(status, code, message, times)
+
+    def next_failure(self, method: str, path: str) -> Failure | None:
+        with self._lock:
+            failure = self.failures.get((method, path))
+            if failure is not None:
+                failure.times -= 1
+                if failure.times <= 0:
+                    del self.failures[(method, path)]
+            return failure
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -480,7 +493,7 @@ class _Handler(BaseHTTPRequestHandler):
         path = url.path
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
 
-        failure = backend.failures.pop((method, path), None)
+        failure = backend.next_failure(method, path)
         if failure is not None:
             self._error(failure.status, failure.code, failure.message)
             return

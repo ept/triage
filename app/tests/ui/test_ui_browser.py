@@ -370,6 +370,45 @@ def test_a_lost_session_is_explained(ui: Session) -> None:
     expect(page.locator("#status-body")).not_to_contain_text("missing or wrong token")
 
 
+def test_one_failed_request_for_the_status_changes_nothing(ui: Session) -> None:
+    # The relay in front of the app answers like this when it loses a connection to the app.
+    # A moment later the same request works, so the user should not see anything of it.
+    page = ui.open("#chat")
+    page.evaluate(
+        """() => {
+            window.statusTexts = [];
+            new MutationObserver(() => {
+                window.statusTexts.push(document.getElementById("status-body").textContent);
+            }).observe(document.getElementById("status-body"), {childList: true});
+        }"""
+    )
+    lost = "the request to the upstream server failed"
+    ui.backend.fail_next("GET", "/api/status", 503, "unavailable", lost)
+    asked = len(ui.backend.seen("GET", "/api/status"))
+    page.locator("#sync-now").click()
+    # The request that fails, and the one that repeats it, much sooner than the usual 5 s.
+    for _ in range(30):
+        if len(ui.backend.seen("GET", "/api/status")) >= asked + 2:
+            break
+        page.wait_for_timeout(100)
+    assert len(ui.backend.seen("GET", "/api/status")) >= asked + 2
+    assert ("GET", "/api/status") not in ui.backend.failures
+    expect(page.locator("#status-body .llm")).to_be_visible()
+    texts = page.evaluate("() => window.statusTexts")
+    assert not any("upstream" in text for text in texts), texts
+
+
+def test_a_status_that_keeps_failing_is_reported(ui: Session) -> None:
+    page = ui.open("#chat")
+    ui.backend.fail_next(
+        "GET", "/api/status", 503, "unavailable", "could not connect to the app", times=2
+    )
+    page.locator("#sync-now").click()
+    expect(page.locator("#status-body")).to_contain_text("could not connect to the app")
+    # And it comes back by itself when the app answers again.
+    expect(page.locator("#status-body .llm")).to_be_visible(timeout=10_000)
+
+
 def test_a_refused_request_is_reported(ui: Session) -> None:
     page = ui.open("#policy")
     ui.backend.fail_next(

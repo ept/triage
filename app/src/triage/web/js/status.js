@@ -7,10 +7,17 @@ import { attempt } from "./shared.js";
 
 const IDLE_INTERVAL = 5000;
 const SYNCING_INTERVAL = 1000;
+// A single request for the status can fail for reasons that are over a moment later (the
+// relay in front of the app lost a connection, the app is being restarted after an update).
+// What is shown stays as it is, and the request is repeated after this long; only when that
+// fails too is the failure shown in place of the status.
+const RETRY_INTERVAL = 1000;
 
 // Notices the user has dismissed, by time and text.
 const dismissed = new Set();
 let timer = null;
+// How many requests for the status have failed in a row.
+let failures = 0;
 
 function accountsView(status) {
   const list = el("ul", { class: "plain-list accounts" });
@@ -116,10 +123,17 @@ async function poll() {
   let interval = IDLE_INTERVAL;
   try {
     const status = await api.status();
+    failures = 0;
     render(status);
     if (status.sync?.state === "running") interval = SYNCING_INTERVAL;
   } catch (error) {
-    clear(byId("status-body")).append(el("div", { class: "error-text", text: error.message }));
+    failures += 1;
+    // A session that has ended does not come back by asking again.
+    if (failures === 1 && error.code !== "session_ended") {
+      interval = RETRY_INTERVAL;
+    } else {
+      clear(byId("status-body")).append(el("div", { class: "error-text", text: error.message }));
+    }
   }
   timer = setTimeout(poll, interval);
 }

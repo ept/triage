@@ -717,6 +717,18 @@ class _HeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+KEEP_ALIVE_SECONDS = 300
+"""How long the server keeps a connection on which nothing is asked.
+
+Every request reaches the app through the gateway's relay, which keeps connections for reuse
+and gives up an unused one after 90 seconds. The app must not close a connection before the
+relay does: a request that the relay sends at the moment the app closes the connection is
+lost, and the interface shows the relay's error ("the request to the upstream server failed").
+With the server's usual 5 seconds that happened now and then, because the interface asks for
+the status every 5 seconds.
+"""
+
+
 def main() -> None:
     """Run the app as it runs inside the email sandbox."""
     import uvicorn
@@ -728,7 +740,14 @@ def main() -> None:
     app = App()
     app.start()
     with contextlib.suppress(KeyboardInterrupt):
-        uvicorn.run(app.asgi, host="0.0.0.0", port=8080, access_log=False, log_level="warning")  # noqa: S104
+        uvicorn.run(
+            app.asgi,
+            host="0.0.0.0",  # noqa: S104
+            port=8080,
+            access_log=False,
+            log_level="warning",
+            timeout_keep_alive=KEEP_ALIVE_SECONDS,
+        )
     app.close()
 
 
