@@ -52,7 +52,7 @@ This is an early version. What exists, and how far it has been tested:
 | Host tool `triage`           | Implemented; its logic is unit-tested and it builds on macOS, but `triage up` has **not yet been run against Docker** |
 | Container images             | **Not yet built with Docker.** The build steps of all three Dockerfiles have been replayed inside the real base images without Docker (except the Rust installation in the coding sandbox image), and the resulting gateway and app start and talk to each other |
 | LLM sandbox profile          | Written, **not yet tested on macOS**                                   |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking) and the window for the mail accounts have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, and the accounts window |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking) and the window for the mail accounts have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, the accounts window, and the application bundle made by `make-app.sh` |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
 
@@ -262,6 +262,21 @@ cd ~/src/triage-trusted/trusted/wrapper
 cargo install --locked --path .               # installs the `email-triage` command
 email-triage                                  # instead of `triage up`; stop that first
 ```
+
+Or make it an application that starts from the Finder, the Dock or Spotlight:
+
+```sh
+cd ~/src/triage-trusted/trusted/wrapper
+./make-app.sh                                 # makes ~/Applications/Email Triage.app
+```
+
+`make-app.sh` builds the same program and puts it, with an icon, into an application bundle
+(another directory can be given as its argument). Run it again after each change to the
+trusted base that you have reviewed. The application is a different file from the
+`email-triage` command, so its first start runs the self-test again and asks again for access
+to the Keychain. Started this way it has no terminal: what it would print is in its windows.
+This has not been tried on a Mac yet; if the application does not start, the command still
+does, and says why.
 
 The self-test shows a page that tries to reach a second server in every way a page has, in a web
 view set up like the one for the app; the control does the same without the restrictions, to

@@ -29,6 +29,7 @@ use triage_host::{run, secrets, settings};
 use triage_wrapper::accounts;
 use triage_wrapper::bridge::{Bridge, Request};
 use triage_wrapper::checked::{self, Subject};
+use triage_wrapper::environment;
 use triage_wrapper::links::{self, Asking, Link};
 use triage_wrapper::pages::{self, Decision, Phase};
 use triage_wrapper::proxy::Proxy;
@@ -597,6 +598,15 @@ fn main() {
         }
     }
 
+    // Before any thread is started: as an application, the wrapper does not get the search
+    // path on which `docker` is found (see `environment.rs`).
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(path) = environment::search_path(&path, home.as_deref(), |place| place.is_dir()) {
+        // SAFETY: no other thread exists yet that could read the environment.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
     let wake = event_loop.create_proxy();
     let stop = Arc::new(AtomicBool::new(false));
@@ -646,6 +656,12 @@ fn main() {
                 window_id,
                 ..
             } => windows.closed(window_id),
+            // The program is ending without the user having quit in one of the ways above
+            // (from the Dock, say): the containers must not be left running.
+            Event::LoopDestroyed if !windows.quitting => {
+                windows.stop.store(true, Ordering::SeqCst);
+                run::down(&DockerCli);
+            }
             _ => {}
         }
     })
