@@ -18,7 +18,11 @@
 //! * it cannot open windows, start downloads, or use the camera, microphone or location;
 //! * the interfaces that do not go through proxies (WebRTC for direct connections between
 //!   browsers, WebTransport over UDP) are removed from every frame before any page script runs;
-//! * there is no channel from its pages to this program.
+//! * there is no channel from its pages to this program, with one exception: when a page
+//!   tries to go to another address or to open a window on one, the attempt is stopped, and
+//!   the address is reported (to `stopped`). The wrapper takes that as a request to open a
+//!   link, and asks the user in a window of its own (see [`crate::links`]). Pages are told
+//!   that this is so ([`ANNOUNCE`]), so that the app can make the links in emails clickable.
 
 use std::net::SocketAddr;
 
@@ -148,9 +152,23 @@ const REMOVE_DIRECT_CONNECTIONS: &str = r#"
 })();
 "#;
 
+/// Runs in every frame before any script of the page, and tells the app that it is shown by
+/// this wrapper, in which following a link to another site asks the user whether to open it in
+/// their browser. (In an ordinary browser the app leaves such links dead.) Nothing depends on
+/// the app believing it: every attempt to leave is stopped and asked about either way.
+pub const ANNOUNCE: &str = r#"
+(() => {
+  try {
+    Object.defineProperty(window, "emailTriageWrapper", {
+      value: Object.freeze({ opensLinks: true }), writable: false, configurable: false,
+    });
+  } catch (ignored) {}
+})();
+"#;
+
 /// Applies every restriction to a web view that is going to show the app at `app`, with the
 /// proxy that listens on `proxy_port` as its only way out. `stopped` is told what was stopped
-/// here and the address concerned.
+/// here and the address concerned; that is all a page can make this program hear.
 ///
 /// Fails if a restriction cannot be applied on this system; the app must then not be shown.
 pub fn restrict<'a>(
@@ -192,6 +210,7 @@ pub fn restrict<'a>(
         })
         // `false`: not only in the main frame, but in every frame.
         .with_initialization_script_for_main_only(REMOVE_DIRECT_CONNECTIONS, false)
+        .with_initialization_script_for_main_only(ANNOUNCE, false)
         .with_devtools(false);
     Ok(builder)
 }

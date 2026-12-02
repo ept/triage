@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod checked;
+pub mod links;
 pub mod pages;
 pub mod proxy;
 pub mod view;

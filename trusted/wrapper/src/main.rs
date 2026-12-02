@@ -2,7 +2,8 @@
 //!
 //! Opens a window that shows the app's web interface and nothing else (see `view.rs`), starts
 //! the sandboxes like `triage up` does, and asks in a window of its own before any message goes
-//! to the coding agent. Quitting stops the sandboxes.
+//! to the coding agent, and before a link from the app is opened in the system's browser (see
+//! `links.rs`). Quitting stops the sandboxes.
 //!
 //! This is part of the trusted base: build it from a fresh clone of the repository at a commit
 //! you have reviewed (see README.md). `email-triage --self-test` checks on this machine that
@@ -13,9 +14,9 @@ mod selftest;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -26,9 +27,10 @@ use triage_host::run::Frontend;
 use triage_host::{run, settings};
 use triage_wrapper::bridge::{Bridge, Request};
 use triage_wrapper::checked::{self, Subject};
+use triage_wrapper::links::{self, Asking, Link};
 use triage_wrapper::pages::{self, Decision, Phase};
 use triage_wrapper::proxy::Proxy;
-use triage_wrapper::view;
+use triage_wrapper::view::{self, Stopped};
 use wry::{WebView, WebViewBuilder};
 
 const NAME: &str = "Email Triage";
@@ -43,7 +45,10 @@ enum Message {
     Confined(Result<(), String>),
     /// Supervision has ended, with an error unless the user asked for it.
     Ended(Result<(), String>),
-    /// The user chose an answer in the approval window with this id.
+    /// A page in the app's window tried to go to this address, or to open a window on it,
+    /// and was stopped. If it is a link, the user is asked whether to open it in the browser.
+    Leaving(String),
+    /// The user chose an answer in the window with this id (an approval, or a link).
     Decided(WindowId, Decision),
     /// The user wants to quit (from the menu, which only macOS has).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -248,6 +253,10 @@ struct Windows {
     /// Open questions: the window, and where the answer goes. Dropping an entry answers no.
     questions: HashMap<WindowId, (Pane, mpsc::Sender<bool>)>,
     warnings: HashMap<WindowId, Pane>,
+    /// The question about a link, if one is open: its window, and the link if it may be
+    /// opened (a window without one only says why a link was not opened).
+    link: Option<(Pane, Option<Link>)>,
+    asking: Asking,
     quitting: bool,
     /// Whether the app has been shown, for the wording when something goes wrong.
     phase: Phase,
@@ -293,9 +302,12 @@ impl Windows {
                     self.questions.insert(pane.window.id(), (pane, answer));
                 }
             }
+            Message::Leaving(url) => self.ask_about_link(target, &url),
             Message::Decided(id, decision) => {
                 if let Some((_pane, answer)) = self.questions.remove(&id) {
                     answer.send(decision == Decision::Send).ok();
+                } else if self.link_window() == Some(id) {
+                    self.link_decided(target, decision);
                 }
             }
             Message::Started { url, ui_port } => {
@@ -354,6 +366,59 @@ impl Windows {
         false
     }
 
+    fn link_window(&self) -> Option<WindowId> {
+        self.link.as_ref().map(|(pane, _link)| pane.window.id())
+    }
+
+    /// A page in the app's window was stopped from going to `url`. If that is an address that
+    /// may be opened in the browser, the user is asked, in a window that the page has no part
+    /// in except for the address. `Asking` says when: never while such a window is open.
+    fn ask_about_link(&mut self, target: &EventLoopWindowTarget<Message>, url: &str) {
+        let now = Instant::now();
+        if self.quitting || self.app.is_none() || !self.asking.may_ask(now) {
+            return;
+        }
+        let (title, html, link) = match Link::parse(url) {
+            Ok(link) => ("Open this link?", pages::link_page(&link), Some(link)),
+            Err(refused) if links::worth_mentioning(url) => (
+                "Link not opened",
+                pages::refused_link_page(url, refused.reason()),
+                None,
+            ),
+            // Not a link that anyone could have clicked: stopped, and that is all.
+            Err(_) => return,
+        };
+        if let Ok(pane) = open_own(target, title, (640.0, 420.0), html, &self.wake) {
+            pane.window.set_focus();
+            self.link = Some((pane, link));
+            self.asking.asked(now);
+        }
+    }
+
+    fn link_decided(&mut self, target: &EventLoopWindowTarget<Message>, decision: Decision) {
+        let now = Instant::now();
+        let open = match decision {
+            // Too soon after the window appeared to be an answer to it: it stays open.
+            Decision::Open if !self.asking.yes_counts(now) => return,
+            Decision::Open => true,
+            Decision::DoNotOpen => false,
+            // Not an answer that this window offers.
+            Decision::Send | Decision::DoNotSend => return,
+        };
+        let link = self.link.take().and_then(|(_pane, link)| link);
+        self.asking.answered(now);
+        if let (true, Some(link)) = (open, link)
+            && let Err(error) = links::open(&link)
+        {
+            let html = pages::refused_link_page(link.as_str(), &error);
+            if let Ok(pane) = open_own(target, "Link not opened", (640.0, 420.0), html, &self.wake)
+            {
+                self.link = Some((pane, None));
+                self.asking.asked(now);
+            }
+        }
+    }
+
     fn show_app(
         &mut self,
         target: &EventLoopWindowTarget<Message>,
@@ -363,9 +428,17 @@ impl Windows {
         let app = SocketAddr::from((Ipv4Addr::LOCALHOST, ui_port));
         let proxy = Proxy::start(app).map_err(|error| format!("no proxy: {error}"))?;
         let proxy_port = proxy.port();
-        // What is stopped is not reported anywhere: the page that tried is the app's, and has
-        // no say here. `--self-test` shows that stopping works.
-        let builder = view::restrict(WebViewBuilder::new(), app, proxy_port, |_what, _url| {})?;
+        // Everything that is stopped stays stopped (`--self-test` shows that this works). An
+        // attempt to go elsewhere is also passed on, as a request to open a link.
+        let wake = Arc::new(Mutex::new(self.wake.clone()));
+        let stopped = move |what: Stopped, url: &str| {
+            if matches!(what, Stopped::Navigation | Stopped::NewWindow)
+                && let Ok(wake) = wake.lock()
+            {
+                wake.send_event(Message::Leaving(url.to_string())).ok();
+            }
+        };
+        let builder = view::restrict(WebViewBuilder::new(), app, proxy_port, stopped)?;
         // The window starts empty. The app is loaded when `Confined` arrives.
         let pane = open(target, NAME, (1180.0, 800.0), move |_window| builder)?;
         pane.window.set_focus();
@@ -389,6 +462,7 @@ impl Windows {
         self.stop.store(true, Ordering::SeqCst);
         self.questions.clear();
         self.warnings.clear();
+        self.link = None;
         self.app = None;
         if let Some(pane) = &self.status {
             self.log.push("Stopping ...".into());
@@ -420,6 +494,9 @@ impl Windows {
             .any(|pane| pane.as_ref().is_some_and(|pane| pane.window.id() == id));
         if main {
             self.quit();
+        } else if self.link_window() == Some(id) {
+            self.link = None;
+            self.asking.answered(Instant::now());
         } else {
             // Closing a question without answering it means no.
             self.questions.remove(&id);
@@ -459,6 +536,8 @@ fn main() {
         waiting_to_load: None,
         questions: HashMap::new(),
         warnings: HashMap::new(),
+        link: None,
+        asking: Asking::default(),
         quitting: false,
         phase: Phase::Starting,
     };

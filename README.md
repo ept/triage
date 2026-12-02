@@ -52,7 +52,7 @@ This is an early version. What exists, and how far it has been tested:
 | Host tool `triage`           | Implemented; its logic is unit-tested and it builds on macOS, but `triage up` has **not yet been run against Docker** |
 | Container images             | **Not yet built with Docker.** The build steps of all three Dockerfiles have been replayed inside the real base images without Docker (except the Rust installation in the coding sandbox image), and the resulting gateway and app start and talk to each other |
 | LLM sandbox profile          | Written, **not yet tested on macOS**                                   |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, and that quitting stops the containers |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking) has been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, and opening a link |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
 
@@ -203,10 +203,22 @@ The wrapper app
   show the app if the setting is not there.
   Navigating elsewhere, opening windows, downloads, camera, microphone and the interfaces that
   do not go through proxies (WebRTC, WebTransport) are switched off, and pages have no channel
-  to the wrapper. On macOS, WebRTC and WebTransport are switched off in WebKit itself, because
+  to the wrapper except the one for links, below. On macOS, WebRTC and WebTransport are switched off in WebKit itself, because
   WebTransport is also offered inside workers, where the wrapper cannot remove it by script;
   so are service workers and shared workers, which run outside the page. These, too, are
-  settings that Apple has not published. Links to other sites therefore do nothing yet.
+  settings that Apple has not published.
+* A link in an email opens in your browser, after the wrapper has asked. The window that shows
+  the app still goes nowhere: when a page in it tries to go to another address or to open a
+  window on one, the wrapper stops that and takes it as a request to open a link. It then shows,
+  in a window of its own, the name of the site and the whole address, and hands the address to
+  your browser only if you choose "Open in browser" there. That choice is the click that counts,
+  since a page can pretend that a link was clicked. Only one such question is open at a time,
+  and a yes in the moment the window appears is ignored, so that it cannot be put under a click
+  meant for something else. Only `http` and `https` addresses with an ordinary site name are
+  offered: none with a user name before the site, none to numeric addresses or to this
+  computer; for a link that is refused, a window says why. An address can carry a little
+  information out of your mail, which is why you see all of it first. In an ordinary browser
+  (`triage up`) links in emails stay dead. Text written by the model never contains links.
 * Before a message goes to the coding agent, a window of the wrapper's own shows its exact text
   and asks. Closing that window, or quitting, means no.
 * Quitting (closing the main window, or Cmd-Q) stops and removes the containers.
