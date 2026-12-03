@@ -2,9 +2,13 @@
 //!
 //! The model sees the content of emails. Its server therefore only ever runs inside the macOS
 //! sandbox described by `../../llm/llama-server.sb`, which is built into this program: no
-//! outgoing connections, nothing written, and nothing of the user's read except the directory
-//! that the model file is in. Where there is no `sandbox-exec`, the server is not started.
+//! network, nothing written, and nothing of the user's read except the directory that the
+//! model file is in. Where there is no `sandbox-exec`, the server is not started.
 //! The command is the one that `llm/run-llm.sh` runs by hand; keep the two alike.
+//!
+//! Without a network, the server listens on a Unix socket: a file in a directory that is
+//! made for each start. The gateway finds the model at a port of this machine as before;
+//! the connections that arrive there are passed on to the socket (`triage_host::relay`).
 //!
 //! What is different from running it by hand:
 //!
@@ -16,6 +20,8 @@
 //!   process ([`supervise`], which is this program started with [`SUPERVISE`]) that holds
 //!   one end of a pipe to the wrapper. When the pipe closes (the wrapper has stopped the
 //!   server, or has gone away in any manner) that process ends the server and itself.
+//!   The same process listens on the port and passes the connections on, so that the port
+//!   is open for exactly as long as somebody watches over the server.
 //!   Should that process be ended without warning as well, the server stays behind; it is
 //!   ended before the next one is started (see `triage_host::llm`, which keeps the record of
 //!   which process the server is).
@@ -35,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use triage_host::control::{self, Applied};
 use triage_host::llm;
+use triage_host::relay;
 use triage_host::settings::{self, HostConfig, Session};
 
 use crate::accounts::{STYLE, decode, encode};
@@ -53,8 +60,9 @@ const PROFILE: &str = include_str!("../../llm/llama-server.sb");
 /// The model server's program, looked for on the search path.
 pub const PROGRAM: &str = "llama-server";
 
-/// The argument with which this program runs [`supervise`]: after it comes the file for the
-/// record of the server's process, and then the command.
+/// The argument with which this program runs [`supervise`]: after it come the file for the
+/// record of the server's process, the port to listen on, the socket that the server listens
+/// on, and then the command.
 pub const SUPERVISE: &str = "--model-server";
 
 /// How long a server is given to end when it is asked to.
@@ -87,20 +95,21 @@ pub fn find_in_path(program: &str, path: &OsStr) -> Option<PathBuf> {
 
 /// The options that the server is started with.
 ///
-/// * `--host 127.0.0.1`: never listen on other interfaces.
+/// * `--host <socket>`: listen on this Unix socket (the server takes a path that ends in
+///   `.sock` for one), and on no port. The sandbox allows nothing else.
 /// * `--jinja`: use the model's chat template, which is what makes tool calls work.
 /// * `--offline`: never download anything.
 /// * `--no-webui`: only the API is needed.
 /// * `--cache-ram`: the server keeps the state of earlier prompts in memory to answer
 ///   faster, by default up to 8 GB on top of the model itself. That is limited to 2 GB.
-pub fn server_options(model: &Path, port: u16) -> Vec<OsString> {
-    let mut options: Vec<OsString> = vec!["--model".into(), model.into()];
-    let port = port.to_string();
+pub fn server_options(model: &Path, socket: &Path) -> Vec<OsString> {
+    let mut options: Vec<OsString> = vec![
+        "--model".into(),
+        model.into(),
+        "--host".into(),
+        socket.into(),
+    ];
     let rest = [
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &port,
         "--jinja",
         "--offline",
         "--no-webui",
@@ -113,13 +122,14 @@ pub fn server_options(model: &Path, port: u16) -> Vec<OsString> {
     options
 }
 
-/// The whole command that runs `server` with `model` inside the sandbox. Both must be real
-/// paths (without symbolic links), which is what the sandbox profile compares with.
+/// The whole command that runs `server` with `model` inside the sandbox, listening on
+/// `socket`. All three must be real paths (without symbolic links), which is what the
+/// sandbox profile compares with.
 pub fn sandboxed(
     sandbox: &Path,
     server: &Path,
     model: &Path,
-    port: u16,
+    socket: &Path,
 ) -> Result<Vec<OsString>, String> {
     let directory = model
         .parent()
@@ -132,7 +142,7 @@ pub fn sandboxed(
     let mut command: Vec<OsString> = vec![
         sandbox.into(),
         "-D".into(),
-        format!("LISTEN=localhost:{port}").into(),
+        parameter("SOCKET", socket.as_os_str()),
         "-D".into(),
         parameter("MODEL_DIR", directory.as_os_str()),
         "-D".into(),
@@ -141,20 +151,87 @@ pub fn sandboxed(
         PROFILE.into(),
         server.into(),
     ];
-    command.extend(server_options(model, port));
+    command.extend(server_options(model, socket));
     Ok(command)
+}
+
+/// The name of the socket's file in its directory. The server takes a path for a socket by
+/// this ending.
+const SOCKET: &str = "llm.sock";
+
+/// Makes a new directory that only the user can enter, for the socket that a server listens
+/// on, and returns the socket's path in it (real, without symbolic links). It is made in a
+/// temporary directory, because those are the only places where the sandbox lets the server
+/// make a file: the user's own one, or failing that the system's.
+pub fn socket_path() -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let name = format!("triage-llm-{}", &settings::random_token()?[..12]);
+    let mut reasons = Vec::new();
+    for base in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+        let Ok(base) = base.canonicalize() else {
+            continue;
+        };
+        if !writable_in_the_sandbox(&base) {
+            reasons.push(format!("{} is not a temporary directory", base.display()));
+            continue;
+        }
+        let directory = base.join(&name);
+        let socket = directory.join(SOCKET);
+        if socket.as_os_str().as_bytes().len() > relay::MAX_SOCKET_PATH {
+            reasons.push(format!("{} is too long a path", socket.display()));
+            continue;
+        }
+        // Not `create_all`: a directory that is there already is somebody else's.
+        match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => return Ok(socket),
+            Err(error) => reasons.push(format!("{}: {error}", directory.display())),
+        }
+    }
+    Err(format!(
+        "no place for the model server's socket ({})",
+        reasons.join("; ")
+    ))
+}
+
+/// Whether the sandbox profile lets the server make a file under `directory` (see its rules
+/// for writing). Elsewhere than on macOS there is no such sandbox, and no such limit.
+fn writable_in_the_sandbox(directory: &Path) -> bool {
+    !cfg!(target_os = "macos")
+        || directory.starts_with("/private/tmp")
+        || directory.starts_with("/private/var/folders")
+}
+
+/// Removes the socket and the directory that was made for it.
+fn remove_socket(socket: &Path) {
+    std::fs::remove_file(socket).ok();
+    if let Some(directory) = socket.parent() {
+        std::fs::remove_dir(directory).ok();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // The process that keeps the server from outliving the wrapper
 
 /// Runs `command`, and ends it as soon as this process's standard input is closed. Which
-/// process it is, is noted in the file `record` for as long as it runs. Returns the status
-/// to exit with. This is all that the program does when it is started with [`SUPERVISE`];
-/// it never opens a window or reads a secret then.
-pub fn supervise(record: &Path, command: &[OsString]) -> i32 {
+/// process it is, is noted in the file `record` for as long as it runs. Meanwhile the
+/// connections that arrive at `port` of this machine are passed on to `socket`, which is
+/// where the command listens. Returns the status to exit with. This is all that the program
+/// does when it is started with [`SUPERVISE`]; it never opens a window or reads a secret
+/// then.
+pub fn supervise(record: &Path, port: u16, socket: &Path, command: &[OsString]) -> i32 {
     let Some((program, arguments)) = command.split_first() else {
         return 2;
+    };
+    // First the port: if it cannot be had, no model is read into memory for nothing.
+    let listener = match relay::listen(port) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("{error}");
+            remove_socket(socket);
+            return 125;
+        }
     };
     let mut child = match Command::new(program)
         .args(arguments)
@@ -164,9 +241,11 @@ pub fn supervise(record: &Path, command: &[OsString]) -> i32 {
         Ok(child) => child,
         Err(error) => {
             eprintln!("{}: {error}", Path::new(program).display());
+            remove_socket(socket);
             return 127;
         }
     };
+    relay::serve(listener, socket.to_path_buf());
     // The sandbox does not start the server as a process of its own but becomes it, so
     // this is the server. Without the record, the server is run all the same.
     let server = child.id();
@@ -196,6 +275,7 @@ pub fn supervise(record: &Path, command: &[OsString]) -> i32 {
             Ok(Some(status)) => {
                 use std::os::unix::process::ExitStatusExt;
                 llm::forget_server(record, server);
+                remove_socket(socket);
                 return status
                     .code()
                     .or(status.signal().map(|signal| 128 + signal))
@@ -208,6 +288,7 @@ pub fn supervise(record: &Path, command: &[OsString]) -> i32 {
             child.kill().ok();
             child.wait().ok();
             llm::forget_server(record, server);
+            remove_socket(socket);
             return 0;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -326,7 +407,8 @@ impl Server {
         llm::end_recorded_server(start.record, PATIENCE);
         let port = free_port()?;
         let key = settings::random_token()?;
-        let command = sandboxed(&sandbox, &server, &model, port)?;
+        let socket = socket_path()?;
+        let command = sandboxed(&sandbox, &server, &model, &socket)?;
 
         let log = std::fs::OpenOptions::new()
             .write(true)
@@ -341,13 +423,18 @@ impl Server {
         let mut child = Command::new(start.supervisor)
             .arg(SUPERVISE)
             .arg(start.record)
+            .arg(port.to_string())
+            .arg(&socket)
             .args(&command)
             .env(KEY_VARIABLE, &key)
             .stdin(Stdio::piped())
             .stdout(log)
             .stderr(also_log)
             .spawn()
-            .map_err(|error| format!("{}: {error}", start.supervisor.display()))?;
+            .map_err(|error| {
+                remove_socket(&socket);
+                format!("{}: {error}", start.supervisor.display())
+            })?;
         let hold = child.stdin.take();
         let end = Arc::new(End::default());
         {
@@ -836,19 +923,17 @@ mod tests {
     fn the_server_is_started_with_the_options_of_the_script() {
         // `llm/run-llm.sh` starts the server by hand. Whoever changes one must change both.
         let script = include_str!("../../llm/run-llm.sh");
-        let options = server_options(Path::new("/models/m.gguf"), 8012);
+        let options = server_options(Path::new("/models/m.gguf"), Path::new("/tmp/x/llm.sock"));
         let fixed: Vec<String> = options
             .iter()
             .map(|option| option.to_string_lossy().into_owned())
-            .filter(|option| option != "/models/m.gguf" && option != "8012")
+            .filter(|option| option != "/models/m.gguf" && option != "/tmp/x/llm.sock")
             .collect();
         assert_eq!(
             fixed,
             [
                 "--model",
                 "--host",
-                "127.0.0.1",
-                "--port",
                 "--jinja",
                 "--offline",
                 "--no-webui",
@@ -860,7 +945,7 @@ mod tests {
         );
         for line in [
             "--model \"$model\" \\",
-            "--host 127.0.0.1 --port \"$port\" \\",
+            "--host \"$socket\" \\",
             "--jinja --offline --no-webui \\",
             "--ctx-size 16384 --cache-ram 2048",
         ] {
@@ -868,6 +953,14 @@ mod tests {
         }
         assert!(script.contains("export LLAMA_API_KEY="));
         assert_eq!(KEY_VARIABLE, "LLAMA_API_KEY");
+        // No port for the server, there as here: the port is the relay's.
+        assert!(!script.contains("--port"));
+        assert!(!options.iter().any(|option| option == "--port"));
+        assert!(script.contains("model-server \"$port\" \"$socket\" -- \\"));
+        assert!(script.contains("-D \"SOCKET=$socket\" \\"));
+        // The socket's name is one that the server takes for a socket.
+        assert!(SOCKET.ends_with(".sock"));
+        assert!(script.contains("socket=\"$socket_dir/llm.sock\""));
     }
 
     #[test]
@@ -876,7 +969,7 @@ mod tests {
             Path::new("/usr/bin/sandbox-exec"),
             Path::new("/opt/homebrew/Cellar/llama.cpp/1/bin/llama-server"),
             Path::new("/Users/robin/models/small model.gguf"),
-            49200,
+            Path::new("/private/tmp/triage-llm-0123456789ab/llm.sock"),
         )
         .unwrap();
         let text: Vec<String> = command
@@ -889,7 +982,7 @@ mod tests {
             text[1..7],
             [
                 "-D",
-                "LISTEN=localhost:49200",
+                "SOCKET=/private/tmp/triage-llm-0123456789ab/llm.sock",
                 "-D",
                 "MODEL_DIR=/Users/robin/models",
                 "-D",
@@ -898,12 +991,23 @@ mod tests {
         );
         assert_eq!(text[7], "-p");
         assert_eq!(text[8], PROFILE);
-        for parameter in ["LISTEN", "MODEL_DIR", "SERVER"] {
+        for parameter in ["SOCKET", "MODEL_DIR", "SERVER"] {
             assert!(PROFILE.contains(&format!("(param \"{parameter}\")")));
         }
-        assert!(PROFILE.contains("(deny network-outbound)"));
-        // Nothing is exempt from that, and nothing is opened in other programs.
-        assert!(!PROFILE.contains("(allow network-outbound"));
+        // No network but the socket: the only rules about the network are these three.
+        let network: Vec<&str> = PROFILE
+            .lines()
+            .filter(|line| line.contains("network") && !line.starts_with(";;"))
+            .collect();
+        assert_eq!(
+            network,
+            [
+                "(deny network*)",
+                "(allow network-bind (literal (param \"SOCKET\")))",
+                "(allow network-inbound (literal (param \"SOCKET\")))"
+            ]
+        );
+        // Nothing is opened in other programs.
         assert!(PROFILE.contains("(deny lsopen)"));
         assert!(PROFILE.contains("(deny appleevent-send)"));
         // Of the system's services, only the compiler for the GPU can be reached. A later
@@ -928,7 +1032,11 @@ mod tests {
             text[10..12],
             ["--model", "/Users/robin/models/small model.gguf"]
         );
-        assert!(text.contains(&"49200".to_string()));
+        assert_eq!(
+            text[12..14],
+            ["--host", "/private/tmp/triage-llm-0123456789ab/llm.sock"]
+        );
+        assert!(!text.iter().any(|part| part == "--port"));
         assert!(!text.iter().any(|part| part.contains("API_KEY")));
     }
 

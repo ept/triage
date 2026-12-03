@@ -5,8 +5,9 @@
 ;; GPU inference through Metal needs more of the system than is worth listing, and then takes
 ;; away what matters:
 ;;
-;;   * no outgoing network connections (it may only accept connections on its own port), and
-;;     no looking up of host names, which would be a way of sending something;
+;;   * no network: no connections out, no looking up of host names (which would be a way
+;;     of sending something), and no port to listen on. The server listens on a Unix socket,
+;;     which only programs on this machine can reach, and only the user's;
 ;;   * no talking to the system's services, apart from the one that compiles programs for
 ;;     the GPU: other services do things for whoever asks (one of them opened an address in
 ;;     the browser for a program in this sandbox, before it was refused);
@@ -17,17 +18,15 @@
 ;;     directory;
 ;;   * no starting of other programs.
 ;;
-;; What it does not achieve (tried on macOS 27.2 in December 2026):
+;; What it does not achieve (tried on macOS 27.2 in December 2026): it still starts from
+;; "everything allowed" for the kinds of operation that are not named below (devices through
+;; IOKit, shared memory, system settings and the like).
 ;;
-;;   * It does not keep the server to the loopback interface. `localhost:<port>` in the rules
-;;     for listening limits the port, not the address: a program in this sandbox can listen
-;;     on that port on all interfaces, and accepts connections from other machines there.
-;;     That the server listens on 127.0.0.1 only is the doing of its `--host` option. Adding
-;;     `(remote ip "localhost:*")` to the rule is no remedy: with it, nothing can listen at
-;;     all. What works is no network whatever and a Unix socket to listen on (the server can
-;;     do that), but then something outside the sandbox has to pass connections on to it.
-;;   * It still starts from "everything allowed" for the kinds of operation that are not
-;;     named below (devices through IOKit, shared memory, system settings and the like).
+;; Why a socket and not a port: a rule such as `(allow network-bind (local ip
+;; "localhost:8012"))` limits the port, not the address. A program in such a sandbox can
+;; listen on that port on all interfaces, and accepts connections from other machines there
+;; (tried). Adding `(remote ip "localhost:*")` is no remedy: with it, nothing can listen at
+;; all (tried).
 ;;
 ;; Use it through `run-llm.sh`, which fills in the parameters. The wrapper app has this file
 ;; built in, and fills in the parameters itself (wrapper/src/model.rs).
@@ -35,15 +34,15 @@
 (version 1)
 (allow default)
 
-;; --- Network: accept connections on its own port, never connect out. Nothing is exempt:
-;; not even the system's resolver, whose socket a lookup of a host name goes through (with
-;; it allowed, a lookup inside this sandbox returned addresses; the server starts, answers
-;; and is as fast without it).
-(deny network-outbound)
-(deny network-bind)
-(allow network-bind (local ip (param "LISTEN")))
-(deny network-inbound)
-(allow network-inbound (local ip (param "LISTEN")))
+;; --- Network: none. The server listens on a Unix socket, which is a file, and nothing else:
+;; no port to listen on, no connection out, and no looking up of host names (a lookup goes
+;; through the system resolver's socket, and with that allowed, a lookup inside this sandbox
+;; returned addresses). Connections reach the socket through the relay, which runs outside
+;; the sandbox and listens on 127.0.0.1 (host/src/relay.rs). The socket's file is made by the
+;; server, in a directory under one of the temporary directories that may be written to.
+(deny network*)
+(allow network-bind (literal (param "SOCKET")))
+(allow network-inbound (literal (param "SOCKET")))
 
 ;; --- System services: none but the compiler for the GPU, without which the server does not
 ;; start ("Unable to reach MTLCompilerService"). With that one allowed and every other lookup

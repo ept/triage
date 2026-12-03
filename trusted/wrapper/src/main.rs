@@ -733,11 +733,16 @@ fn main() {
         .next()
         .is_some_and(|first| first == model::SUPERVISE)
     {
-        let Some(record) = own_arguments.next().map(std::path::PathBuf::from) else {
+        let record = own_arguments.next().map(std::path::PathBuf::from);
+        let port = own_arguments
+            .next()
+            .and_then(|port| port.to_str()?.parse::<u16>().ok());
+        let socket = own_arguments.next().map(std::path::PathBuf::from);
+        let (Some(record), Some(port), Some(socket)) = (record, port, socket) else {
             std::process::exit(2);
         };
         let command: Vec<std::ffi::OsString> = own_arguments.collect();
-        std::process::exit(model::supervise(&record, &command));
+        std::process::exit(model::supervise(&record, port, &socket, &command));
     }
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();

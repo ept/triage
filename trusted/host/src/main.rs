@@ -12,6 +12,7 @@ use triage_host::accounts::{self, Entry};
 use triage_host::control::Control;
 use triage_host::docker::{Cli as DockerCli, Docker};
 use triage_host::llm;
+use triage_host::relay;
 use triage_host::run::{self, Frontend, describe_kind, down, load_accounts, load_config};
 use triage_host::sandbox::{self, Grant};
 use triage_host::secrets::{self, SecretStore};
@@ -84,6 +85,15 @@ enum Command {
     Status,
     /// Log the coding agent in (interactive)
     CodingLogin,
+    /// Run a model server that listens on a Unix socket, and pass connections that arrive at
+    /// a port of this machine (127.0.0.1 only) on to it. Used by trusted/llm/run-llm.sh
+    ModelServer {
+        port: u16,
+        socket: PathBuf,
+        /// The command that runs the server, after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -320,6 +330,12 @@ fn run(command: Command) -> Result<(), String> {
             );
             docker.interactive(&args).map(|_| ())
         }
+        // Uses nothing of the rest: no data directory, no secrets, no Docker.
+        Command::ModelServer {
+            port,
+            socket,
+            command,
+        } => std::process::exit(relay::run_behind(port, &socket, &command)?),
     }
 }
 

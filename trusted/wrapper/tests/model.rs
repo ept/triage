@@ -4,8 +4,9 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -252,24 +253,81 @@ fn the_server_runs_in_the_sandbox_and_ends_when_it_is_let_go() {
     assert!(alive(pid));
     assert_eq!(server.ended(), None);
 
-    // The sandbox was given the port, the directory of the model, and the real program.
+    // The sandbox was given the socket, the directory of the model, and the real program.
     let bin = setup.root.join("bin");
+    let recorded = setup.recorded("sandbox");
+    let socket = PathBuf::from(
+        recorded
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("SOCKET="))
+            .expect("the socket comes first"),
+    );
     assert_eq!(
-        setup.recorded("sandbox"),
+        recorded,
         format!(
-            "LISTEN=localhost:{}\nMODEL_DIR={}\nSERVER={}",
-            server.port,
+            "SOCKET={}\nMODEL_DIR={}\nSERVER={}",
+            socket.display(),
             setup.home().join("models").display(),
             bin.join("llama-server").display()
         )
     );
+    // The server is told to listen on the socket, and is given no port.
     let arguments = setup.recorded("arguments");
     let expected = format!(
-        "--model\n{}\n--host\n127.0.0.1\n--port\n{}\n--jinja",
+        "--model\n{}\n--host\n{}\n--jinja",
         model.display(),
-        server.port
+        socket.display()
     );
     assert!(arguments.starts_with(&expected), "{arguments}");
+    assert!(!arguments.contains("--port"));
+    assert!(!arguments.contains(&server.port.to_string()));
+    // The socket is to be in a new directory that only the user can enter, with a real
+    // path (which is what the sandbox compares with).
+    assert!(socket.ends_with("llm.sock"));
+    let directory = socket.parent().unwrap().to_path_buf();
+    assert_eq!(directory.canonicalize().unwrap(), directory);
+    assert_eq!(
+        directory.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+
+    // The port is open on the loopback interface, and what arrives there reaches the
+    // socket. Before the server listens on it, a connection is closed again.
+    let connect = || {
+        let client = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+    };
+    let mut early = Vec::new();
+    connect().read_to_end(&mut early).ok();
+    assert!(early.is_empty());
+    // The stand-in does not listen; the test does, in the server's place.
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut client = connect();
+    client.write_all(b"GET /health HTTP/1.0\r\n\r\n").unwrap();
+    let (mut connection, _) = listener.accept().unwrap();
+    let mut request = [0u8; 24];
+    connection.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"GET /health HTTP/1.0\r\n\r\n");
+    connection.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+    drop(connection);
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer, "HTTP/1.0 200 OK\r\n\r\n");
+    // Which is what the wrapper asks to learn whether the model is ready.
+    let asking = std::thread::spawn({
+        let port = server.port;
+        move || triage_wrapper::model::health(port)
+    });
+    let (mut connection, _) = listener.accept().unwrap();
+    connection.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+    drop(connection);
+    assert_eq!(asking.join().unwrap(), triage_wrapper::model::Health::Ready);
+    drop(listener);
     // A key was made up, and reached the server through its environment only.
     let key = setup.recorded("key");
     assert_eq!(key.len(), 64);
@@ -288,9 +346,17 @@ fn the_server_runs_in_the_sandbox_and_ends_when_it_is_let_go() {
 
     // Letting go of the server (as happens to all of a program's pipes when it ends, in
     // whatever manner) ends it.
+    let port = server.port;
     drop(server);
     wait_until_gone(pid);
     wait_for(|| (!setup.record().exists()).then_some(()));
+    // With it go the port, the socket and its directory.
+    wait_for(|| {
+        TcpStream::connect(("127.0.0.1", port))
+            .is_err()
+            .then_some(())
+    });
+    wait_for(|| (!directory.exists()).then_some(()));
 }
 
 #[test]
@@ -442,13 +508,14 @@ fn the_gateway_is_told_the_port_and_the_key_of_this_start() {
     assert_eq!(local.tell_gateway(), Ok(triage_host::control::Applied::Now));
     let (request, body) = received.recv().unwrap();
     assert_eq!(request, "PUT /control/v1/llm HTTP/1.1");
-    let port = setup
-        .recorded("sandbox")
-        .lines()
-        .next()
-        .unwrap()
-        .trim_start_matches("LISTEN=localhost:")
-        .to_string();
+    // The gateway is told a port of this machine, as before: the one on which connections
+    // are taken and passed on to the server's socket.
+    let port: u16 = body["base_url"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("http://host.docker.internal:"))
+        .and_then(|port| port.parse().ok())
+        .expect("a port of this machine");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
     assert_eq!(
         body,
         json!({"base_url": format!("http://host.docker.internal:{port}"),
