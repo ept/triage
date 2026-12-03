@@ -879,6 +879,10 @@ mod tests {
             assert!(PROFILE.contains(&format!("(param \"{parameter}\")")));
         }
         assert!(PROFILE.contains("(deny network-outbound)"));
+        // Nothing is exempt from that, and nothing is opened in other programs.
+        assert!(!PROFILE.contains("(allow network-outbound"));
+        assert!(PROFILE.contains("(deny lsopen)"));
+        assert!(PROFILE.contains("(deny appleevent-send)"));
         assert!(PROFILE.contains("(deny file-write*)"));
         assert!(PROFILE.contains("(deny file-read* (subpath \"/Users\"))"));
         // Then the server and its options; the key is not among the arguments.

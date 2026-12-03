@@ -5,10 +5,24 @@
 ;; GPU inference through Metal needs a long and version-dependent list of system services, and
 ;; then takes away what matters:
 ;;
-;;   * no outgoing network connections (it may only accept connections on its own port);
+;;   * no outgoing network connections (it may only accept connections on its own port), and
+;;     no looking up of host names, which would be a way of sending something;
+;;   * no asking the system to open an address or a file in another program, and no sending
+;;     of events to other programs;
 ;;   * no writing to the file system, apart from temporary directories;
 ;;   * no reading of anything under /Users apart from the model directory;
 ;;   * no starting of other programs.
+;;
+;; What it does not achieve (tried on macOS 27.2 in December 2026):
+;;
+;;   * It does not keep the server to the loopback interface. `localhost:<port>` in the rules
+;;     for listening limits the port, not the address: a program in this sandbox can listen
+;;     on that port on all interfaces. That the server listens on 127.0.0.1 only is the doing
+;;     of its `--host` option.
+;;   * Because it starts from "everything allowed", system services other than the ones
+;;     named below can still be asked to do things. The remedy is a list of the services
+;;     that the server needs, with everything else refused; that list has to be found by
+;;     trying on a Mac, which has not been done.
 ;;
 ;; Use it through `run-llm.sh`, which fills in the parameters. The wrapper app has this file
 ;; built in, and fills in the parameters itself (wrapper/src/model.rs).
@@ -16,13 +30,26 @@
 (version 1)
 (allow default)
 
-;; --- Network: accept connections on the loopback port, never connect out.
+;; --- Network: accept connections on its own port, never connect out. Nothing is exempt:
+;; not even the system's resolver, whose socket a lookup of a host name goes through (with
+;; it allowed, a lookup inside this sandbox returned addresses; the server starts, answers
+;; and is as fast without it).
 (deny network-outbound)
-(allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (deny network-bind)
 (allow network-bind (local ip (param "LISTEN")))
 (deny network-inbound)
 (allow network-inbound (local ip (param "LISTEN")))
+
+;; --- Other programs: nothing may be opened in them, and nothing sent to them. Launch
+;; Services opens an address in the browser for whoever asks (tried: from inside this sandbox,
+;; without the lines below, the browser opened), and the address can carry data. The services
+;; are refused by name as well, in case the first rule is not what stops a request.
+(deny lsopen)
+(deny appleevent-send)
+(deny mach-lookup
+    (global-name "com.apple.coreservices.launchservicesd")
+    (global-name "com.apple.coreservices.quarantine-resolver")
+    (global-name "com.apple.lsd.open"))
 
 ;; --- File system: read-only, and nothing of the user's except the models.
 (deny file-write*)
