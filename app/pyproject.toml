@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",
     "nh3>=0.3",
+    "pypdf>=6",
     "starlette>=0.40",
     "uvicorn>=0.30",
 ]

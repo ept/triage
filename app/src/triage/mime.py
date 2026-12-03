@@ -374,6 +374,10 @@ class _Walk:
     inline_images: dict[str, tuple[str, bytes]] = field(default_factory=dict)
     inline_bytes: int = 0
     problems: list[str] = field(default_factory=list)
+    want: int | None = None
+    """The position, in ``attachments``, of the one attachment whose content is wanted."""
+    content: bytes | None = None
+    """That content, once the walk has come to it."""
 
 
 def _safe[T](function: Callable[[], T], default: T) -> T:
@@ -465,14 +469,14 @@ def _children(part: Message) -> list[Message]:
     return []
 
 
-def _attached_message_size(message: Message) -> int:
-    """The size of an attached message, which has to be serialised again to be measured."""
+def _attached_message_bytes(message: Message) -> bytes:
+    """An attached message, which has to be serialised again to be had (or measured)."""
     for policy in (None, email.policy.compat32):
         try:
-            return len(message.as_bytes(policy=policy))
+            return message.as_bytes(policy=policy)
         except Exception:  # noqa: S112 - a malformed message may not survive the round trip
             continue
-    return 0
+    return b""
 
 
 def _collect(part: Message, depth: int, walk: _Walk) -> _Bodies:
@@ -506,8 +510,10 @@ def _collect(part: Message, depth: int, walk: _Walk) -> _Bodies:
 
     if maintype == "message" and children:
         # An attached message. It is listed as an attachment and not descended into.
-        size = _attached_message_size(children[0])
-        _add_attachment(walk, Attachment(_filename(part), content_type, size, None, False))
+        data = _attached_message_bytes(children[0])
+        _add_attachment(
+            walk, Attachment(_filename(part), content_type, len(data), None, False), data
+        )
         return bodies
 
     filename = _filename(part)
@@ -529,7 +535,7 @@ def _collect(part: Message, depth: int, walk: _Walk) -> _Bodies:
     data = _payload_bytes(part)
     content_id = _content_id(part)
     inline = disposition == "inline" or (content_id is not None and disposition != "attachment")
-    _add_attachment(walk, Attachment(filename, content_type, len(data), content_id, inline))
+    _add_attachment(walk, Attachment(filename, content_type, len(data), content_id, inline), data)
     if (
         content_id is not None
         and content_type in INLINE_IMAGE_TYPES
@@ -542,9 +548,30 @@ def _collect(part: Message, depth: int, walk: _Walk) -> _Bodies:
     return bodies
 
 
-def _add_attachment(walk: _Walk, attachment: Attachment) -> None:
+def _add_attachment(walk: _Walk, attachment: Attachment, data: bytes) -> None:
     if len(walk.attachments) < MAX_ATTACHMENTS:
+        if len(walk.attachments) == walk.want:
+            walk.content = data
         walk.attachments.append(attachment)
+
+
+def attachment_content(raw: bytes, index: int) -> tuple[Attachment, bytes] | None:
+    """The attachment at position ``index`` of ``parse_message(raw).attachments``, with its
+    content: the decoded bytes of the part, or an attached message as it would be sent.
+
+    The content is hostile input like the rest of the message. Nothing here interprets it.
+    """
+    if index < 0:
+        return None
+    message, _ = _parse_structure(raw)
+    walk = _Walk(want=index)
+    try:
+        _collect(message, 0, walk)
+    except Exception:
+        return None
+    if walk.content is None or index >= len(walk.attachments):
+        return None
+    return walk.attachments[index], walk.content
 
 
 # --------------------------------------------------------------------------------------------
