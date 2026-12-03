@@ -733,8 +733,11 @@ fn main() {
         .next()
         .is_some_and(|first| first == model::SUPERVISE)
     {
+        let Some(record) = own_arguments.next().map(std::path::PathBuf::from) else {
+            std::process::exit(2);
+        };
         let command: Vec<std::ffi::OsString> = own_arguments.collect();
-        std::process::exit(model::supervise(&command));
+        std::process::exit(model::supervise(&record, &command));
     }
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();

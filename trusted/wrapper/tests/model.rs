@@ -13,6 +13,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use triage_host::llm::SERVER_RECORD;
 use triage_wrapper::model::{LOG, Local, Server, Start};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_email-triage");
@@ -87,10 +88,14 @@ impl Setup {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Where the programs are looked for: among the stand-ins only. (On a Mac, `/usr/bin`
+    /// has a real `sandbox-exec`.)
     fn search_path(&self) -> OsString {
-        let mut path = OsString::from(self.root.join("bin"));
-        path.push(":/usr/bin:/bin");
-        path
+        OsString::from(self.root.join("bin"))
+    }
+
+    fn record(&self) -> PathBuf {
+        self.data().join(SERVER_RECORD)
     }
 
     fn configure(&self, settings: Value) {
@@ -157,13 +162,26 @@ fn wait_for<T>(mut what: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Whether the process runs. One that has ended and that nobody has collected (which is
+/// what becomes of a process whose parent was ended, where nothing adopts it) does not.
 fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+fn parent(pid: u32) -> u32 {
+    let output = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
         .unwrap()
-        .success()
 }
 
 fn wait_until_gone(pid: u32) {
@@ -227,6 +245,7 @@ fn the_server_runs_in_the_sandbox_and_ends_when_it_is_let_go() {
         search_path: &search_path,
         model: &model,
         log: &log,
+        record: &setup.record(),
     };
     let server = Server::start(&start, || panic!("it did not end by itself")).unwrap();
     let pid = setup.server();
@@ -263,9 +282,62 @@ fn the_server_runs_in_the_sandbox_and_ends_when_it_is_let_go() {
     });
     assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 
+    // While it runs, which process it is, is on record.
+    let record = wait_for(|| std::fs::read_to_string(setup.record()).ok());
+    assert!(record.starts_with(&format!("{pid}\n")), "{record}");
+
     // Letting go of the server (as happens to all of a program's pipes when it ends, in
     // whatever manner) ends it.
     drop(server);
+    wait_until_gone(pid);
+    wait_for(|| (!setup.record().exists()).then_some(()));
+}
+
+#[test]
+fn a_server_whose_supervisor_was_ended_too_is_ended_before_the_next_start() {
+    let setup = Setup::new();
+    let log = setup.data().join(LOG);
+    let model = setup.model("small.gguf");
+    let search_path = setup.search_path();
+    let start = Start {
+        supervisor: Path::new(PROGRAM),
+        sandbox: "sandbox-exec",
+        search_path: &search_path,
+        model: &model,
+        log: &log,
+        record: &setup.record(),
+    };
+    let (sender, ended) = mpsc::channel();
+    let first = Server::start(&start, move || sender.send(()).unwrap()).unwrap();
+    let left_behind = setup.server();
+    wait_for(|| setup.record().exists().then_some(()));
+    assert!(alive(left_behind));
+
+    // What `kill -KILL` of everything called `email-triage` does to the process that is
+    // there to end the server: it gets no chance to.
+    let supervisor = parent(left_behind);
+    assert_ne!(supervisor, std::process::id());
+    Command::new("kill")
+        .args(["-KILL", &supervisor.to_string()])
+        .status()
+        .unwrap();
+    ended.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(first.ended().is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(alive(left_behind), "nothing has ended the server");
+
+    // The next start ends it first, and then runs a server of its own.
+    let second = Server::start(&start, || panic!("it did not end by itself")).unwrap();
+    assert!(!alive(left_behind));
+    let pid = setup.server();
+    assert_ne!(pid, left_behind);
+    let record = wait_for(|| {
+        std::fs::read_to_string(setup.record())
+            .ok()
+            .filter(|record| record.starts_with(&format!("{pid}\n")))
+    });
+    assert!(!record.is_empty());
+    drop(second);
     wait_until_gone(pid);
 }
 
@@ -285,6 +357,7 @@ fn a_server_that_ends_by_itself_is_reported() {
         search_path: &search_path,
         model: &model,
         log: &log,
+        record: &setup.record(),
     };
     let (sender, ended) = mpsc::channel();
     let server = Server::start(&start, move || sender.send(()).unwrap()).unwrap();
@@ -302,6 +375,7 @@ fn a_server_that_ends_by_itself_is_reported() {
         search_path: &search_path,
         model: &model,
         log: &log,
+        record: &setup.record(),
     };
     let (sender, ended) = mpsc::channel();
     let server = Server::start(&start, move || sender.send(()).unwrap()).unwrap();

@@ -284,6 +284,11 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Down => {
             down(&docker);
+            // The wrapper's model server, if one was left behind (see `llm.rs`).
+            let record = data.join(llm::SERVER_RECORD);
+            if llm::end_recorded_server(&record, std::time::Duration::from_secs(5)) {
+                println!("Ended the local model's server, which was still running.");
+            }
             std::fs::remove_file(data.join("session.json")).ok();
             Ok(())
         }

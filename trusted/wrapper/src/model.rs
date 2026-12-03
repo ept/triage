@@ -16,6 +16,9 @@
 //!   process ([`supervise`], which is this program started with [`SUPERVISE`]) that holds
 //!   one end of a pipe to the wrapper. When the pipe closes (the wrapper has stopped the
 //!   server, or has gone away in any manner) that process ends the server and itself.
+//!   Should that process be ended without warning as well, the server stays behind; it is
+//!   ended before the next one is started (see `triage_host::llm`, which keeps the record of
+//!   which process the server is).
 //!
 //! The window that shows the state of all this and takes the model file is at the end of
 //! this file. Its pages work like those for the accounts (see `accounts.rs`): their links and
@@ -50,8 +53,12 @@ const PROFILE: &str = include_str!("../../llm/llama-server.sb");
 /// The model server's program, looked for on the search path.
 pub const PROGRAM: &str = "llama-server";
 
-/// The argument with which this program runs [`supervise`] on the arguments after it.
+/// The argument with which this program runs [`supervise`]: after it comes the file for the
+/// record of the server's process, and then the command.
 pub const SUPERVISE: &str = "--model-server";
+
+/// How long a server is given to end when it is asked to.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The variable in which `llama-server` takes the key that requests must carry. (Not an
 /// argument, so that the key does not show up in the list of processes.)
@@ -141,10 +148,11 @@ pub fn sandboxed(
 // ---------------------------------------------------------------------------------------------
 // The process that keeps the server from outliving the wrapper
 
-/// Runs `command`, and ends it as soon as this process's standard input is closed. Returns
-/// the status to exit with. This is all that the program does when it is started with
-/// [`SUPERVISE`]; it never opens a window or reads a secret then.
-pub fn supervise(command: &[OsString]) -> i32 {
+/// Runs `command`, and ends it as soon as this process's standard input is closed. Which
+/// process it is, is noted in the file `record` for as long as it runs. Returns the status
+/// to exit with. This is all that the program does when it is started with [`SUPERVISE`];
+/// it never opens a window or reads a secret then.
+pub fn supervise(record: &Path, command: &[OsString]) -> i32 {
     let Some((program, arguments)) = command.split_first() else {
         return 2;
     };
@@ -159,6 +167,12 @@ pub fn supervise(command: &[OsString]) -> i32 {
             return 127;
         }
     };
+    // The sandbox does not start the server as a process of its own but becomes it, so
+    // this is the server. Without the record, the server is run all the same.
+    let server = child.id();
+    if let Err(error) = llm::record_server(record, server) {
+        eprintln!("the server's process could not be noted: {error}");
+    }
     let closed = Arc::new(AtomicBool::new(false));
     {
         let closed = closed.clone();
@@ -181,6 +195,7 @@ pub fn supervise(command: &[OsString]) -> i32 {
             // Ended by a signal: reported the way a shell does.
             Ok(Some(status)) => {
                 use std::os::unix::process::ExitStatusExt;
+                llm::forget_server(record, server);
                 return status
                     .code()
                     .or(status.signal().map(|signal| 128 + signal))
@@ -192,6 +207,7 @@ pub fn supervise(command: &[OsString]) -> i32 {
         if closed.load(Ordering::SeqCst) {
             child.kill().ok();
             child.wait().ok();
+            llm::forget_server(record, server);
             return 0;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -280,6 +296,9 @@ pub struct Start<'a> {
     pub model: &'a Path,
     /// The file that receives what the server prints.
     pub log: &'a Path,
+    /// The file in which the server's process is noted (`triage_host::llm::SERVER_RECORD`
+    /// in the data directory).
+    pub record: &'a Path,
 }
 
 impl Server {
@@ -303,6 +322,8 @@ impl Server {
                 .map_err(|error| format!("{}: {error}", file.display()))
         };
         let (server, model) = (real(&server)?, real(start.model)?);
+        // A server that an earlier run left behind would keep its memory next to this one.
+        llm::end_recorded_server(start.record, PATIENCE);
         let port = free_port()?;
         let key = settings::random_token()?;
         let command = sandboxed(&sandbox, &server, &model, port)?;
@@ -319,6 +340,7 @@ impl Server {
             .map_err(|error| format!("{}: {error}", start.log.display()))?;
         let mut child = Command::new(start.supervisor)
             .arg(SUPERVISE)
+            .arg(start.record)
             .args(&command)
             .env(KEY_VARIABLE, &key)
             .stdin(Stdio::piped())
@@ -478,6 +500,7 @@ impl Local {
             search_path: &self.search_path,
             model,
             log: &self.data.join(LOG),
+            record: &self.data.join(llm::SERVER_RECORD),
         };
         *state = match llm::check_model(model, self.home.as_deref())
             .and_then(|_| Server::start(&start, move || ended()))

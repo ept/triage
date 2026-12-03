@@ -595,8 +595,11 @@ async fn drafts() {
         "{header}"
     );
     assert!(header.contains("Content-Type: text/plain"), "{header}");
-    assert!(!header.to_lowercase().contains("bcc"));
-    assert!(!header.to_lowercase().contains("\nreply-to:"));
+    // No such header fields. (Looked for as fields: the letters "bcc" turn up in a random
+    // message identifier about once in a hundred runs.)
+    let fields: Vec<String> = header.lines().map(str::to_lowercase).collect();
+    assert!(!fields.iter().any(|field| field.starts_with("bcc:")));
+    assert!(!fields.iter().any(|field| field.starts_with("reply-to:")));
     assert!(body.contains("Thursday works."));
 
     // A reply cannot be addressed to someone who was not part of the conversation.
