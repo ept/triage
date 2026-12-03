@@ -274,6 +274,8 @@ pub struct Gateway {
     pub settings: Settings,
     pub tls: Arc<rustls::ClientConfig>,
     pub http: reqwest::Client,
+    /// For requests that are relayed to the app and to the local LLM (see `relay.rs`).
+    pub relay: reqwest::Client,
     accounts: RwLock<Vec<Arc<Account>>>,
     llm: RwLock<Option<LlmConfig>>,
     pub oplog: OpLog,
@@ -289,11 +291,13 @@ impl Gateway {
     pub fn new(settings: Settings) -> std::io::Result<Gateway> {
         let tls = imap::tls_config();
         let http = imap::http_client(&tls);
+        let relay = crate::relay::client(&tls);
         let oplog = OpLog::open(&settings.data_dir)?;
         Ok(Gateway {
             settings,
             tls,
             http,
+            relay,
             accounts: RwLock::new(Vec::new()),
             llm: RwLock::new(None),
             oplog,

@@ -32,12 +32,35 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, drop: &[&str]) {
     }
 }
 
-/// Sends `request` to `url` and returns the upstream response, streaming both bodies.
+/// The HTTP client for relayed requests. It makes a connection for every request.
+///
+/// A client that keeps connections for reuse loses a request now and then: the server on the
+/// other side closes a connection that it considers unused at the moment the next request is
+/// sent on it. The request cannot be sent again by itself, because its body is passed through
+/// as it arrives. Both servers that requests are relayed to (the app, and the local LLM's
+/// server) close unused connections after a few seconds, and both are on this machine, where
+/// a new connection costs next to nothing.
+pub fn client(tls: &std::sync::Arc<rustls::ClientConfig>) -> reqwest::Client {
+    reqwest::Client::builder()
+        // Not used (the servers are reached over plain HTTP on this machine), but the client
+        // cannot be built without a TLS configuration.
+        .tls_backend_preconfigured(tls.as_ref().clone())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("the HTTP client configuration is valid")
+}
+
+/// Sends `request` to `url` and returns the response, streaming both bodies. `server` says
+/// what is at that address ("the app"), for the message when it cannot be reached.
 ///
 /// `drop_request_headers` are removed from the request (in addition to hop-by-hop headers), and
 /// `add_request_headers` are added to it.
 pub async fn forward(
     client: &reqwest::Client,
+    server: &str,
     url: &str,
     request: Request<Body>,
     drop_request_headers: &[&str],
@@ -57,11 +80,11 @@ pub async fn forward(
         .await
         .map_err(|error| {
             ApiError::unavailable(if error.is_connect() {
-                "could not connect to the upstream server"
+                format!("{server} cannot be reached (nothing answers at its address)")
             } else if error.is_timeout() {
-                "the upstream server did not answer in time"
+                format!("{server} did not answer in time")
             } else {
-                "the request to the upstream server failed"
+                format!("the request to {server} failed")
             })
         })?;
 
@@ -72,7 +95,7 @@ pub async fn forward(
     let body = Body::from_stream(upstream.bytes_stream().map_err(std::io::Error::other));
     response
         .body(body)
-        .map_err(|_| ApiError::unavailable("the upstream server sent an invalid response"))
+        .map_err(|_| ApiError::unavailable(format!("{server} sent an invalid response")))
 }
 
 /// Joins a base URL and a request path (with query string).

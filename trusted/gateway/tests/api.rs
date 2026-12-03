@@ -820,6 +820,75 @@ async fn the_app_being_down_is_reported() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().contains_key("content-security-policy"));
+    // The message says what could not be reached: the app shows it to the user.
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the app cannot be reached"),
+        "{message}"
+    );
+}
+
+/// A server that answers the first request on each connection, leaves the connection open as
+/// if for more, and closes it without an answer when a second request arrives. Servers that
+/// close unused connections after a while do this to a request that arrives at that moment.
+async fn serve_one_request_per_connection() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match connection.read(&mut buffer).await {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&buffer[..n]),
+                        _ => return,
+                    }
+                }
+                connection
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await
+                    .ok();
+                // Wait for anything more, then drop the connection.
+                let _more = connection.read(&mut buffer).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_relayed_request_is_not_sent_on_a_connection_that_was_used_before() {
+    let server = serve_one_request_per_connection().await;
+    let gateway = TestGateway::start(&server, 20).await;
+    gateway
+        .control(reqwest::Method::PUT, "/control/v1/llm")
+        .json(&json!({"base_url": server}))
+        .send()
+        .await
+        .unwrap();
+    for round in 0..3 {
+        let from_the_llm = gateway
+            .http
+            .get(format!("{}/v1/llm/v1/models", gateway.sandbox))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(from_the_llm.status(), StatusCode::OK, "round {round}");
+        assert_eq!(from_the_llm.text().await.unwrap(), "ok");
+        let from_the_app = gateway
+            .http
+            .get(format!("{}/api/status", gateway.ui))
+            .header("cookie", format!("triage_session={UI_TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(from_the_app.status(), StatusCode::OK, "round {round}");
+        assert_eq!(from_the_app.text().await.unwrap(), "ok");
+    }
 }
 
 /// Stands in for the local LLM server.

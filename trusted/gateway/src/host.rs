@@ -295,10 +295,11 @@ async fn relay_to_app(State(gateway): Shared, request: Request) -> Response {
     {
         add.push((header::COOKIE, value));
     }
-    let mut response = match relay::forward(&gateway.http, &url, request, &["cookie"], add).await {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
-    };
+    let mut response =
+        match relay::forward(&gateway.relay, "the app", &url, request, &["cookie"], add).await {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
     let headers = response.headers_mut();
     headers.append(
         header::CONTENT_SECURITY_POLICY,

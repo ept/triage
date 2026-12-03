@@ -501,7 +501,8 @@ async fn llm_relay(State(gateway): Shared, request: Request) -> ApiResult<Respon
         add.push((header::AUTHORIZATION, value));
     }
     relay::forward(
-        &gateway.http,
+        &gateway.relay,
+        "the local model's server",
         &url,
         request,
         &["authorization", "cookie"],
