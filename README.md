@@ -51,8 +51,8 @@ This is an early version. What exists, and how far it has been tested:
 | App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has only been tried on made-up mail, with a small model (see "Trying a model" below) |
 | Host tool `triage`           | Implemented; its logic is unit-tested and it builds on macOS, but `triage up` has **not yet been run against Docker** |
 | Container images             | **Not yet built with Docker.** The build steps of all three Dockerfiles have been replayed inside the real base images without Docker (except the Rust installation in the coding sandbox image), and the resulting gateway and app start and talk to each other |
-| LLM sandbox profile          | Written, **not yet tested on macOS**                                   |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, the accounts window, the application bundle made by `make-app.sh`, and the start of the local model (which depends on the sandbox profile below) |
+| LLM sandbox profile          | The wrapper starts the model's server in it on macOS, and the app reaches the model. What the profile keeps the server from doing has not been tried on macOS |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, the accounts window, the application bundle made by `make-app.sh`, the self-test as a step of that build (`email-triage --check` has been tried on Linux), and the "Local Model ..." window |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
 
@@ -262,12 +262,21 @@ The wrapper app
 It is part of the trusted base, so build it from the reviewed copy. It needs macOS 14 or later.
 
 Whether the confinement holds depends on how the system's web view behaves, and that can change
-with an update of the system. So the wrapper has a **self-test**, and runs it by itself: at
-start, before anything else, whenever the version of the system's web view or the wrapper
-itself differs from what the self-test last passed with. That takes about half a minute, during
-which a window opens and closes by itself. If it does not pass, nothing is started and the app
-is not shown; the output is in `~/.triage/wrapper-self-test.log`, and what it last passed with
-in `~/.triage/wrapper-self-test.json`. You can also run it by hand, with its control:
+with an update of the system. So the wrapper has a **self-test**, which takes about half a
+minute, during which a window opens and closes by itself. The wrapper remembers which version
+of the system's web view and which build of itself the self-test last passed with (in
+`~/.triage/wrapper-self-test.json`), and does not show the app with any other:
+
+* `make-app.sh` (below) runs the self-test as part of the build, with the program it has just
+  built. If it does not pass, the application is not installed. `email-triage --check` does the
+  same for a program built in another way.
+* At start, the wrapper looks at what is remembered. If it fits, the app starts at once. If it
+  does not (the system's web view was updated, or the program was built without the check),
+  the wrapper runs the self-test itself, before anything else; if it does not pass, nothing is
+  started and the app is not shown. The output of that run is in
+  `~/.triage/wrapper-self-test.log`.
+
+You can also run the self-test by hand, with its control:
 
 ```sh
 cd ~/src/triage-trusted/trusted/wrapper
@@ -288,6 +297,7 @@ To install and start it:
 ```sh
 cd ~/src/triage-trusted/trusted/wrapper
 cargo install --locked --path .               # installs the `email-triage` command
+email-triage --check                          # the self-test, now and not at the first start
 email-triage                                  # instead of `triage up`; stop that first
 ```
 
@@ -298,13 +308,13 @@ cd ~/src/triage-trusted/trusted/wrapper
 ./make-app.sh                                 # makes ~/Applications/Email Triage.app
 ```
 
-`make-app.sh` builds the same program and puts it, with an icon, into an application bundle
-(another directory can be given as its argument). Run it again after each change to the
-trusted base that you have reviewed. The application is a different file from the
-`email-triage` command, so its first start runs the self-test again and asks again for access
-to the Keychain. Started this way it has no terminal: what it would print is in its windows.
-This has not been tried on a Mac yet; if the application does not start, the command still
-does, and says why.
+`make-app.sh` builds the same program, puts it, with an icon, into an application bundle
+(another directory can be given as its argument), and runs its self-test. Run it again after
+each change to the trusted base that you have reviewed. The application is a different file
+from the `email-triage` command, so the self-test is run for each of them, and the application
+asks again for access to the Keychain. Started this way it has no terminal: what it would print
+is in its windows. This has not been confirmed on a Mac yet; if the application does not
+start, the command still does, and says why.
 
 The self-test shows a page that tries to reach a second server in every way a page has, in a web
 view set up like the one for the app; the control does the same without the restrictions, to

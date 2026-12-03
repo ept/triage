@@ -6,6 +6,11 @@
 //! When either differs at start, the self-test runs again before anything else, and the app
 //! is not shown unless it passes.
 //!
+//! The same can be done ahead of the start, with `email-triage --check`. `make-app.sh` does
+//! that with the program it has just built, so that a new build costs its half minute while
+//! it is built and not when it is first started. The start still looks at the record, and
+//! still runs the self-test if the web view has changed since.
+//!
 //! The record is kept in the data directory itself, which no sandbox can write to (they get
 //! directories below it).
 
@@ -102,21 +107,36 @@ pub fn run_self_test(
     output: &Path,
     stopping: impl Fn() -> bool,
 ) -> Result<(), String> {
-    run_until(executable, output, stopping, PATIENCE)
+    run_until(executable, Some(output), stopping, PATIENCE)
 }
 
+/// What `email-triage --check` does: makes sure now, as the start otherwise would, that the
+/// self-test has passed with this subject. The self-test's output goes where this process's
+/// own goes. Returns whether the self-test ran.
+pub fn check_now(data: &Path, subject: &Subject, executable: &Path) -> Result<bool, String> {
+    ensure(data, subject, || {
+        run_until(executable, None, || false, PATIENCE)
+    })
+}
+
+/// `output` is the file for what the self-test prints; without one, it prints where this
+/// process does.
 fn run_until(
     executable: &Path,
-    output: &Path,
+    output: Option<&Path>,
     stopping: impl Fn() -> bool,
     patience: Duration,
 ) -> Result<(), String> {
-    let file =
-        std::fs::File::create(output).map_err(|error| format!("{}: {error}", output.display()))?;
+    let stdout = match output {
+        Some(output) => std::fs::File::create(output)
+            .map_err(|error| format!("{}: {error}", output.display()))?
+            .into(),
+        None => Stdio::inherit(),
+    };
     let mut child = Command::new(executable)
         .arg("--self-test")
         .stdin(Stdio::null())
-        .stdout(file)
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("could not start the self-test: {error}"))?;
@@ -274,7 +294,10 @@ mod tests {
         let patience = Duration::from_secs(30);
 
         let passes = scratch.program(r#"echo "asked for: $1"; exit 0"#);
-        assert_eq!(run_until(&passes, &output, || false, patience), Ok(()));
+        assert_eq!(
+            run_until(&passes, Some(&output), || false, patience),
+            Ok(())
+        );
         assert_eq!(
             std::fs::read_to_string(&output).unwrap(),
             "asked for: --self-test\n"
@@ -282,13 +305,53 @@ mod tests {
 
         let fails = scratch.program("echo FAILED; exit 1");
         assert_eq!(
-            run_until(&fails, &output, || false, patience),
+            run_until(&fails, Some(&output), || false, patience),
             Err("the self-test did not pass".to_string())
         );
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "FAILED\n");
 
         let missing = scratch.0.join("missing");
-        assert!(run_until(&missing, &output, || false, patience).is_err());
+        assert!(run_until(&missing, Some(&output), || false, patience).is_err());
+    }
+
+    #[test]
+    fn a_check_ahead_of_the_start_spares_the_start_the_self_test() {
+        let scratch = Scratch::new("ahead");
+        let ran = scratch.0.join("ran");
+        // Says each time that it was run, and passes while the file `passes` is there.
+        let program = scratch.program(&format!(
+            r#"echo "$1" >> '{}'; test -e '{}'"#,
+            ran.display(),
+            scratch.0.join("passes").display()
+        ));
+        let runs = || std::fs::read_to_string(&ran).unwrap_or_default();
+        let subject = Subject::new("605.1.15", &program).unwrap();
+        let at_start = |subject: &Subject| {
+            ensure(&scratch.0, subject, || {
+                run_until(&program, None, || false, PATIENCE)
+            })
+        };
+
+        // A check that fails leaves nothing that the start could take for a pass.
+        assert_eq!(
+            check_now(&scratch.0, &subject, &program),
+            Err("the self-test did not pass".to_string())
+        );
+        assert!(!passed_before(&scratch.0, &subject));
+        assert_eq!(runs(), "--self-test\n");
+
+        std::fs::write(scratch.0.join("passes"), "").unwrap();
+        assert_eq!(check_now(&scratch.0, &subject, &program), Ok(true));
+        assert!(passed_before(&scratch.0, &subject));
+        // Neither a second check nor the start runs it again.
+        assert_eq!(check_now(&scratch.0, &subject, &program), Ok(false));
+        assert_eq!(at_start(&subject), Ok(false));
+        assert_eq!(runs(), "--self-test\n--self-test\n");
+
+        // The start still runs it when the web view is another one than at the check.
+        let updated = Subject::new("605.1.16", &program).unwrap();
+        assert_eq!(at_start(&updated), Ok(true));
+        assert_eq!(runs(), "--self-test\n--self-test\n--self-test\n");
     }
 
     #[test]
@@ -299,11 +362,11 @@ mod tests {
 
         let start = Instant::now();
         assert_eq!(
-            run_until(&hangs, &output, || false, Duration::from_millis(300)),
+            run_until(&hangs, Some(&output), || false, Duration::from_millis(300)),
             Err("the self-test did not finish".to_string())
         );
         assert_eq!(
-            run_until(&hangs, &output, || true, Duration::from_secs(600)),
+            run_until(&hangs, Some(&output), || true, Duration::from_secs(600)),
             Err("the self-test was interrupted".to_string())
         );
         assert!(start.elapsed() < Duration::from_secs(20));

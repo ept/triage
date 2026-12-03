@@ -11,6 +11,8 @@
 //! you have reviewed (see README.md). `email-triage --self-test` checks on this machine that
 //! the web view is confined; the wrapper runs it by itself before it shows the app, whenever
 //! the system's web view or the wrapper has changed since it last passed (see `checked.rs`).
+//! `email-triage --check` does that ahead of the start, which is how `make-app.sh` makes a
+//! new build pay for its self-test when it is built.
 
 mod selftest;
 
@@ -159,7 +161,8 @@ fn check_confinement(
         frontend.say(
             "Checking that the web view on this machine is confined to the app. This takes \
              about half a minute, and a window opens and closes by itself. It happens once \
-             for each version of the system's web view and of this program.",
+             for each version of the system's web view and of this program (and while the \
+             program is built, if `make-app.sh` builds it).",
         );
     }
     let output = data.join(checked::OUTPUT);
@@ -178,6 +181,45 @@ fn check_confinement(
         frontend.say("The web view is confined.");
     }
     Ok(())
+}
+
+/// `email-triage --check`: makes sure now that the self-test has passed with the web view of
+/// this machine and with this program, so that the start does not have to (see `checked.rs`).
+/// The exit code is 0 if it has passed, now or before.
+fn check_ahead() -> i32 {
+    let checked = || -> Result<bool, String> {
+        let web_view = wry::webview_version()
+            .map_err(|error| format!("the version of the web view: {error}"))?;
+        let executable =
+            std::env::current_exe().map_err(|error| format!("this program's own file: {error}"))?;
+        let subject = Subject::new(&web_view, &executable)?;
+        let data = settings::data_dir()?;
+        std::fs::create_dir_all(&data).map_err(|error| format!("{}: {error}", data.display()))?;
+        checked::check_now(&data, &subject, &executable)
+    };
+    match checked() {
+        Ok(true) => {
+            println!(
+                "\nThe web view is confined. Email Triage will start without the self-test \
+                 until the system's web view or this program changes."
+            );
+            0
+        }
+        Ok(false) => {
+            println!(
+                "The self-test has passed before with this web view and this program; it \
+                 was not run again."
+            );
+            0
+        }
+        Err(reason) => {
+            eprintln!(
+                "\nThe web view on this machine is not known to be confined to the app: \
+                 {reason}. Email Triage would not show the app."
+            );
+            1
+        }
+    }
 }
 
 /// Starts the sandboxes and supervises them, on a thread of its own. Sets `done` at the end.
@@ -700,8 +742,9 @@ fn main() {
         [] => {}
         ["--self-test"] => std::process::exit(selftest::run(true)),
         ["--self-test-control"] => std::process::exit(selftest::run(false)),
+        ["--check"] => std::process::exit(check_ahead()),
         _ => {
-            eprintln!("usage: email-triage [--self-test | --self-test-control]");
+            eprintln!("usage: email-triage [--check | --self-test | --self-test-control]");
             std::process::exit(2);
         }
     }
