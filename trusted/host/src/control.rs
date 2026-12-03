@@ -49,6 +49,25 @@ pub fn apply_accounts(
     session: Option<&Session>,
     accounts: &Value,
 ) -> Result<Applied, String> {
+    apply(config, session, |control| control.set_accounts(accounts))
+}
+
+/// Tells the gateway, if one is running, where the local model's server is (see
+/// `llm::gateway_config`), so that a server started later, or started again, can be used
+/// without a restart of everything else.
+pub fn apply_llm(
+    config: &HostConfig,
+    session: Option<&Session>,
+    llm: &Value,
+) -> Result<Applied, String> {
+    apply(config, session, |control| control.set_llm(llm))
+}
+
+fn apply(
+    config: &HostConfig,
+    session: Option<&Session>,
+    change: impl FnOnce(&Control) -> Result<(), ControlError>,
+) -> Result<Applied, String> {
     let Some(session) = session else {
         return Ok(Applied::AtNextStart);
     };
@@ -58,7 +77,7 @@ pub fn apply_accounts(
         &session.control_token,
         &session.ui_token,
     );
-    match control.set_accounts(accounts) {
+    match change(&control) {
         Ok(()) => Ok(Applied::Now),
         // A session file can outlive its gateway (after a crash, or when Docker was stopped).
         Err(ControlError::Unreachable(_)) => Ok(Applied::AtNextStart),
@@ -181,6 +200,12 @@ impl Control {
     /// credentials) to the gateway, which keeps it in memory only.
     pub fn set_accounts(&self, accounts: &Value) -> Result<(), ControlError> {
         self.try_call("PUT", "/control/v1/accounts", Some(accounts))
+            .map(|_| ())
+    }
+
+    /// Tells the gateway where the local model's server is, and the key that it expects.
+    pub fn set_llm(&self, llm: &Value) -> Result<(), ControlError> {
+        self.try_call("PUT", "/control/v1/llm", Some(llm))
             .map(|_| ())
     }
 
@@ -310,6 +335,24 @@ mod tests {
 
     fn accounts() -> Value {
         json!({"accounts": [{"id": "work", "address": "robin@example.org"}]})
+    }
+
+    #[test]
+    fn a_running_gateway_is_told_where_the_model_is() {
+        let (port, received) = serve_once(200, "{}");
+        let llm = crate::llm::gateway_config(49200, "key-of-this-start");
+        let result = apply_llm(&config(port), Some(&session()), &llm);
+        assert_eq!(result, Ok(Applied::Now));
+        let (request_line, authorization, body) = received.recv().unwrap();
+        assert_eq!(request_line, "PUT /control/v1/llm HTTP/1.1");
+        assert_eq!(authorization, format!("Bearer {TOKEN}"));
+        assert_eq!(
+            body,
+            json!({"base_url": "http://host.docker.internal:49200",
+                   "api_key": "key-of-this-start"})
+        );
+        // With nothing running there is nobody to tell.
+        assert_eq!(apply_llm(&config(1), None, &llm), Ok(Applied::AtNextStart));
     }
 
     #[test]

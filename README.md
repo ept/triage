@@ -52,7 +52,7 @@ This is an early version. What exists, and how far it has been tested:
 | Host tool `triage`           | Implemented; its logic is unit-tested and it builds on macOS, but `triage up` has **not yet been run against Docker** |
 | Container images             | **Not yet built with Docker.** The build steps of all three Dockerfiles have been replayed inside the real base images without Docker (except the Rust installation in the coding sandbox image), and the resulting gateway and app start and talk to each other |
 | LLM sandbox profile          | Written, **not yet tested on macOS**                                   |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking) and the window for the mail accounts have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, the accounts window, and the application bundle made by `make-app.sh` |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, the accounts window, the application bundle made by `make-app.sh`, and the start of the local model (which depends on the sandbox profile below) |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
 
@@ -118,7 +118,7 @@ now. (The wrapper app has a window for this as well: see "The wrapper app" below
 ### 4. Start the local model
 
 The model runs directly on your Mac (containers cannot use the GPU), in a macOS sandbox that
-gives it no network access. Four steps:
+gives it no network access.
 
 **Download a model** in GGUF format that supports tool calls, into a directory that contains
 nothing else: the sandboxed model server can read that directory, and nothing else in your home
@@ -135,7 +135,19 @@ curl -L -C - -o ~/models/gpt-oss-20b-MXFP4.gguf \
 this app yet, so expect to experiment. A smaller alternative is
 `gemma-4-12b-it-Q6_K.gguf` from `unsloth/gemma-4-12b-it-GGUF` (10 GB).
 
-**Make up an API key.** It is a password that you invent, not something you get from a provider:
+**With the wrapper app** (see "The wrapper app" below), that is nearly all: tell it which file
+to use, and it starts the model's server whenever it starts, and stops it when you quit.
+
+```sh
+triage init --repo ~/src/triage --llm-model ~/models/gpt-oss-20b-MXFP4.gguf
+```
+
+The file can also be chosen, and changed, in the wrapper's "Local model" window. There is no
+key to make up and no port to choose: the wrapper does both afresh at every start.
+
+**With `triage up`**, you run the model's server yourself, in three more steps.
+
+*Make up an API key.* It is a password that you invent, not something you get from a provider:
 the gateway presents it to the model server, so that nothing else on your machine (the coding
 sandbox, for instance) can use the model. Generate one and store it in the Keychain:
 
@@ -146,13 +158,13 @@ triage secret llm-api-key               # paste it at the prompt
 
 You do not need to keep the key anywhere else.
 
-**Tell the host tool** which port the model server will use:
+*Tell the host tool* which port the model server will use:
 
 ```sh
 triage init --repo ~/src/triage --llm-port 8012
 ```
 
-**Run the model server** in a terminal window of its own, and leave it running:
+*Run the model server* in a terminal window of its own, and leave it running:
 
 ```sh
 ~/src/triage-trusted/trusted/llm/run-llm.sh ~/models/gpt-oss-20b-MXFP4.gguf 8012
@@ -162,6 +174,9 @@ The script reads the key from the Keychain (macOS may ask you to allow that) and
 `llama-server` in the sandbox. It is ready when it prints that it is listening. The script and
 its sandbox profile have not been tested on macOS yet; if the server fails to start, its output
 says what the sandbox refused.
+
+If both a model file and a port are set, the wrapper uses a server that already answers on that
+port when it starts (one that you started by hand), and starts its own otherwise.
 
 Docker Desktop has a memory limit of its own for the containers (Settings → Resources). About
 8 GB should be enough for this app; lower the limit if it is set higher and memory is tight.
@@ -228,7 +243,20 @@ The wrapper app
   without changing its password, leave the password empty. The pages of this window run no
   scripts: a form is read by the wrapper from the address that the page tries to go to, and
   nothing is loaded. The app's window cannot reach them.
-* Quitting (closing the main window, or Cmd-Q) stops and removes the containers.
+* The local model's server is started by the wrapper, if a model file has been chosen
+  (`triage init --llm-model`, or the "Local model" window: "Local Model ..." in the application
+  menu, or the link under the progress while it starts). It runs `llama-server` in the same
+  sandbox, and with the same options, as `trusted/llm/run-llm.sh`; the sandbox profile is built
+  into the wrapper. The key that protects the server is made up at every start and exists only
+  in the memory of the wrapper, the server and the gateway. The model loads while the
+  containers start; the app says "Local model ready" in its status area once it is there. The
+  window shows whether the server is running, stops it (which frees its memory) and starts it
+  again, and takes another model file, which must be in a directory of its own, because the
+  server can read all of that directory. If the server ends by itself, the window opens and
+  shows what the server printed last, which is also kept in `~/.triage/llm.log`. The server
+  never outlives the wrapper, however the wrapper ends.
+* Quitting (closing the main window, or Cmd-Q) stops and removes the containers, and ends the
+  model's server.
 * Cmd-R loads the app's window afresh.
 
 It is part of the trusted base, so build it from the reviewed copy. It needs macOS 14 or later.
@@ -289,8 +317,8 @@ looked up the name of another machine without connecting to it.
 
 The first start asks for access to the Keychain entries that `triage` created, because it is a
 different program. The rest of setting things up (`triage init`, `triage secret`,
-`triage build-gateway`) and `triage coding-login` still happen on the command line, and the
-local model is still started by hand. If the coding sandbox image has to be built, that happens
+`triage build-gateway`) and `triage coding-login` still happen on the command line. If the
+coding sandbox image has to be built, that happens
 during the first start without visible progress, and takes several minutes.
 
 It is built on `wry` and `tao`, the web view and window libraries underneath Tauri, without the
@@ -311,6 +339,11 @@ cd ~/src/triage-trusted/app             # the reviewed copy; needs uv (brew inst
 TRIAGE_LLM_API_KEY=$(security find-generic-password -s email-triage -a llm-api-key -w) \
     uv run python -m triage.testing.evaluate --url http://127.0.0.1:8012
 ```
+
+This needs a model server that you started by hand (`run-llm.sh`, see "Start the local model"
+above), with the key from the Keychain. The server that the wrapper app starts cannot be used
+for it: only the wrapper and the gateway know its key. Quit the wrapper first, or stop its
+model in the "Local model" window, so that two copies of the model are not in memory at once.
 
 It gives the assistant a few tasks (answer a question, move one message, deal with every
 request of a kind in a full inbox, analyse new messages), prints what the assistant did, and

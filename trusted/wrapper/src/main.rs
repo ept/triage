@@ -4,7 +4,8 @@
 //! the sandboxes like `triage up` does, and asks in a window of its own before any message goes
 //! to the coding agent, and before a link from the app is opened in the system's browser (see
 //! `links.rs`). The mail accounts are set up in another window of its own (`accounts.rs`).
-//! Quitting stops the sandboxes.
+//! It also starts the local model's server, in a sandbox (`model.rs`). Quitting stops the
+//! sandboxes and the model.
 //!
 //! This is part of the trusted base: build it from a fresh clone of the repository at a commit
 //! you have reviewed (see README.md). `email-triage --self-test` checks on this machine that
@@ -31,6 +32,7 @@ use triage_wrapper::bridge::{Bridge, Request};
 use triage_wrapper::checked::{self, Subject};
 use triage_wrapper::environment;
 use triage_wrapper::links::{self, Asking, Link};
+use triage_wrapper::model;
 use triage_wrapper::pages::{self, Decision, Phase};
 use triage_wrapper::proxy::Proxy;
 use triage_wrapper::view::{self, Stopped};
@@ -56,11 +58,18 @@ enum Message {
     /// The user wants the window with the mail accounts (from the menu).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ShowAccounts,
-    /// The user followed a link or sent a form of the accounts pages, in the window with
-    /// this id.
-    Accounts(WindowId, String),
+    /// The user followed a link or sent a form of the accounts pages or the model's pages,
+    /// in the window with this id.
+    Settings(WindowId, String),
     /// The page that answers what the user did in the accounts window.
     AccountsPage(String),
+    /// The user wants the window with the local model (from the menu).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ShowModel,
+    /// The page that answers what the user did in the model's window.
+    ModelPage(String),
+    /// The local model's server has ended without having been stopped.
+    ModelEnded,
     /// The user wants to quit (from the menu, which only macOS has).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Quit,
@@ -120,8 +129,8 @@ fn open_own(
         view::own_page(html, move |url| {
             if let Some(decision) = pages::decision_from_url(url) {
                 wake.send_event(Message::Decided(id, decision)).ok();
-            } else if url.starts_with("accounts:") {
-                wake.send_event(Message::Accounts(id, url.to_string())).ok();
+            } else if url.starts_with("accounts:") || url.starts_with("model:") {
+                wake.send_event(Message::Settings(id, url.to_string())).ok();
             }
         })
     })
@@ -178,6 +187,7 @@ fn supervise(
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     web_view: Result<String, String>,
+    local: Option<Arc<model::Local>>,
 ) {
     let deliver = {
         let wake = wake.clone();
@@ -190,7 +200,18 @@ fn supervise(
     let result = (|| {
         let data = settings::data_dir()?;
         check_confinement(&data, web_view, &frontend)?;
+        // The model takes a while to load: start it first, and let it load meanwhile.
+        if let Some(line) = local.as_ref().and_then(|local| local.start()) {
+            frontend.say(&line);
+        }
         let mut running = run::start(&data, &docker, false, &frontend)?;
+        // The gateway was started with the address of a model server that is started by
+        // hand, if any. The wrapper's own server is at an address of this start.
+        if let Some(Err(error)) = local.as_ref().map(|local| local.tell_gateway()) {
+            frontend.say(&format!(
+                "The gateway could not be told where the local model is: {error}"
+            ));
+        }
         wake.send_event(Message::Started {
             url: running.control.session_url(),
             ui_port: running.config.ui_port,
@@ -216,14 +237,20 @@ fn menu_bar(wake: EventLoopProxy<Message>) -> Option<muda::Menu> {
         true,
         Some(Accelerator::new(Modifiers::META, Code::Comma)),
     );
+    let local_model = MenuItem::with_id("model", "Local Model ...", true, None);
     let quit = MenuItem::with_id(
         "quit",
         format!("Quit {NAME}"),
         true,
         Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
     );
-    app.append_items(&[&accounts, &PredefinedMenuItem::separator(), &quit])
-        .ok()?;
+    app.append_items(&[
+        &accounts,
+        &local_model,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])
+    .ok()?;
     let edit = Submenu::new("Edit", true);
     edit.append_items(&[
         &PredefinedMenuItem::undo(None),
@@ -252,6 +279,8 @@ fn menu_bar(wake: EventLoopProxy<Message>) -> Option<muda::Menu> {
             wake.send_event(Message::Reload).ok();
         } else if event.id() == "accounts" {
             wake.send_event(Message::ShowAccounts).ok();
+        } else if event.id() == "model" {
+            wake.send_event(Message::ShowModel).ok();
         }
     }));
     Some(menu)
@@ -281,6 +310,10 @@ struct Windows {
     asking: Asking,
     /// The window with the mail accounts, if it is open.
     accounts: Option<Pane>,
+    /// The local model's server (none if the data directory is not known), and the window
+    /// about it, if that is open.
+    local: Option<Arc<model::Local>>,
+    model: Option<Pane>,
     quitting: bool,
     /// Whether the app has been shown, for the wording when something goes wrong.
     phase: Phase,
@@ -328,13 +361,33 @@ impl Windows {
             }
             Message::Leaving(url) => self.ask_about_link(target, &url),
             Message::ShowAccounts => self.show_accounts(target),
-            Message::Accounts(from, url) => {
+            Message::ShowModel => self.show_model(target),
+            // The user must not be left wondering why the app does not answer any more: the
+            // model's window says that the server has stopped and what it printed last, and
+            // starts it again.
+            Message::ModelEnded => match &self.model {
+                Some(_) => self.model_request(model::SHOW.to_string()),
+                None => self.show_model(target),
+            },
+            Message::Settings(from, url) => {
                 let window = |pane: &Option<Pane>| pane.as_ref().map(|pane| pane.window.id());
-                if window(&self.accounts) == Some(from) {
+                // Each window can only ask for pages of its own kind.
+                if window(&self.accounts) == Some(from) && url.starts_with("accounts:") {
                     self.accounts_request(url);
-                } else if window(&self.status) == Some(from) && url == accounts::LIST {
-                    // The only thing that another page can do: open the window.
-                    self.show_accounts(target);
+                } else if window(&self.model) == Some(from) && url.starts_with("model:") {
+                    self.model_request(url);
+                } else if window(&self.status) == Some(from) {
+                    // The only thing that another page can do: open one of the windows.
+                    if url == accounts::LIST {
+                        self.show_accounts(target);
+                    } else if url == model::SHOW {
+                        self.show_model(target);
+                    }
+                }
+            }
+            Message::ModelPage(html) => {
+                if let Some(pane) = &self.model {
+                    pane.webview.load_html(&html).ok();
                 }
             }
             Message::AccountsPage(html) => {
@@ -444,6 +497,43 @@ impl Windows {
         });
     }
 
+    /// Opens the window about the local model, or brings it to the front.
+    fn show_model(&mut self, target: &EventLoopWindowTarget<Message>) {
+        if self.quitting {
+            return;
+        }
+        if let Some(pane) = &self.model {
+            pane.window.set_focus();
+            return;
+        }
+        let html = model::waiting_page();
+        if let Ok(pane) = open_own(target, "Local model", (720.0, 600.0), html, &self.wake) {
+            pane.window.set_focus();
+            self.model = Some(pane);
+            self.model_request(model::SHOW.to_string());
+        }
+    }
+
+    /// Does what the user asked for in the model's window, away from the window thread
+    /// (stopping and starting the server takes a moment), and shows the page that answers.
+    fn model_request(&self, url: String) {
+        let (wake, local) = (self.wake.clone(), self.local.clone());
+        std::thread::spawn(move || {
+            let html = match &local {
+                Some(local) => match local.respond(&url) {
+                    Some(html) => html,
+                    // Not an address of the model's pages: nothing happens.
+                    None => return,
+                },
+                None => pages::warning_page(
+                    "The directory with Email Triage's data is not known, so there is no \
+                     model to show.",
+                ),
+            };
+            wake.send_event(Message::ModelPage(html)).ok();
+        });
+    }
+
     fn link_window(&self) -> Option<WindowId> {
         self.link.as_ref().map(|(pane, _link)| pane.window.id())
     }
@@ -542,7 +632,12 @@ impl Windows {
         self.warnings.clear();
         self.link = None;
         self.accounts = None;
+        self.model = None;
         self.app = None;
+        // Its memory is free again while the containers are still being stopped.
+        if let Some(local) = &self.local {
+            local.stop();
+        }
         if let Some(pane) = &self.status {
             self.log.push("Stopping ...".into());
             pane.webview
@@ -578,6 +673,8 @@ impl Windows {
             self.asking.answered(Instant::now());
         } else if self.accounts.as_ref().map(|pane| pane.window.id()) == Some(id) {
             self.accounts = None;
+        } else if self.model.as_ref().map(|pane| pane.window.id()) == Some(id) {
+            self.model = None;
         } else {
             // Closing a question without answering it means no.
             self.questions.remove(&id);
@@ -587,6 +684,17 @@ impl Windows {
 }
 
 fn main() {
+    // Started by the wrapper itself, to run the model's server for as long as the wrapper
+    // lives (see `model.rs`). Nothing else of the program is used then.
+    let mut own_arguments = std::env::args_os().skip(1);
+    if own_arguments
+        .next()
+        .is_some_and(|first| first == model::SUPERVISE)
+    {
+        let command: Vec<std::ffi::OsString> = own_arguments.collect();
+        std::process::exit(model::supervise(&command));
+    }
+
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
@@ -609,6 +717,25 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
     let wake = event_loop.create_proxy();
+    let local = match (settings::data_dir(), std::env::current_exe()) {
+        (Ok(data), Ok(program)) => {
+            let wake = Mutex::new(wake.clone());
+            let ended = move || {
+                if let Ok(wake) = wake.lock() {
+                    wake.send_event(Message::ModelEnded).ok();
+                }
+            };
+            Some(Arc::new(model::Local::new(
+                data,
+                program,
+                model::SANDBOX,
+                std::env::var_os("PATH").unwrap_or_default(),
+                home.clone(),
+                ended,
+            )))
+        }
+        _ => None,
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "macos")]
@@ -629,6 +756,8 @@ fn main() {
         link: None,
         asking: Asking::default(),
         accounts: None,
+        local: local.clone(),
+        model: None,
         quitting: false,
         phase: Phase::Starting,
     };
@@ -643,7 +772,8 @@ fn main() {
                 let (wake, stop, done) = (wake.clone(), stop.clone(), done.clone());
                 let web_view = wry::webview_version()
                     .map_err(|error| format!("the version of the web view: {error}"));
-                std::thread::spawn(move || supervise(wake, stop, done, web_view));
+                let local = local.clone();
+                std::thread::spawn(move || supervise(wake, stop, done, web_view, local));
             }
             Event::UserEvent(message) => {
                 if windows.handle(message, target) {
@@ -660,6 +790,9 @@ fn main() {
             // (from the Dock, say): the containers must not be left running.
             Event::LoopDestroyed if !windows.quitting => {
                 windows.stop.store(true, Ordering::SeqCst);
+                if let Some(local) = &windows.local {
+                    local.stop();
+                }
                 run::down(&DockerCli);
             }
             _ => {}

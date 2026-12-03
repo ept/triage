@@ -11,6 +11,7 @@ use serde_json::Value;
 use triage_host::accounts::{self, Entry};
 use triage_host::control::Control;
 use triage_host::docker::{Cli as DockerCli, Docker};
+use triage_host::llm;
 use triage_host::run::{self, Frontend, describe_kind, down, load_accounts, load_config};
 use triage_host::sandbox::{self, Grant};
 use triage_host::secrets::{self, SecretStore};
@@ -37,9 +38,13 @@ enum Command {
         /// Working tree of the app's repository (the directory containing SPEC.md)
         #[arg(long)]
         repo: PathBuf,
-        /// Port of the local LLM server on this machine
+        /// Port of a local LLM server on this machine that you start by hand
         #[arg(long)]
         llm_port: Option<u16>,
+        /// Model file (GGUF) for the model server that the Email Triage application starts
+        /// by itself
+        #[arg(long)]
+        llm_model: Option<PathBuf>,
         /// Model for the coding agent
         #[arg(long)]
         coding_model: Option<String>,
@@ -145,6 +150,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Init {
             repo,
             llm_port,
+            llm_model,
             coding_model,
         } => {
             let repo = repo
@@ -159,9 +165,19 @@ fn run(command: Command) -> Result<(), String> {
             sandbox::check_mount_path(&repo)?;
             settings::create_directories(&data)?;
             let previous: Option<HostConfig> = settings::read(&data.join("host.json"))?;
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let llm_model = match llm_model {
+                Some(file) => {
+                    let file = std::path::absolute(&file)
+                        .map_err(|e| format!("{}: {e}", file.display()))?;
+                    Some(llm::check_model(&file, home.as_deref())?)
+                }
+                None => previous.as_ref().and_then(|p| p.llm_model.clone()),
+            };
             let config = HostConfig {
                 repo,
                 llm_port: llm_port.or(previous.as_ref().and_then(|p| p.llm_port)),
+                llm_model,
                 coding_model: coding_model
                     .or(previous.as_ref().and_then(|p| p.coding_model.clone())),
                 control_port: previous.as_ref().map_or(8101, |p| p.control_port),
@@ -249,6 +265,14 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Up { rebuild } => {
             let mut running = run::start(&data, &docker, rebuild, &Terminal)?;
+            if running.config.llm_port.is_none() && running.config.llm_model.is_some() {
+                println!(
+                    "Note: the model file that is set up is for the Email Triage application, \
+                     which starts the model's server itself. `triage up` does not: start the \
+                     server by hand (trusted/llm/run-llm.sh), and give its port with \
+                     `triage init --llm-port`."
+                );
+            }
             println!();
             println!("Open the app at:\n  {}", running.control.session_url());
             println!(

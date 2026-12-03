@@ -190,7 +190,10 @@ pub fn status_page(phase: Phase, lines: &[String], error: Option<&str>) -> Strin
     // The accounts can be changed while nothing runs: a wrong password may be why.
     let accounts = match phase {
         Phase::Stopping => "",
-        _ => "\n<p><a href=\"accounts:list\">Mail accounts ...</a></p>",
+        _ => {
+            "\n<p><a href=\"accounts:list\">Mail accounts ...</a> &nbsp; \
+             <a href=\"model:show\">Local model ...</a></p>"
+        }
     };
     page(
         heading,
@@ -275,6 +278,7 @@ mod tests {
                 page.matches("href=").count(),
                 page.matches("href=\"decision:").count()
                     + page.matches("href=\"accounts:list\"").count()
+                    + page.matches("href=\"model:show\"").count()
             );
             assert!(
                 !page.contains("<two>") && !page.contains("<failed>") && !page.contains("<40>")

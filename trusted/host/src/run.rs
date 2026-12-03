@@ -258,8 +258,8 @@ pub fn start(
         .set_accounts(&json!({"accounts": accounts}))
         .map_err(|error| error.to_string())?;
     frontend.say(&format!("{} account(s) configured.", accounts.len()));
-    if config.llm_port.is_none() {
-        frontend.say("No local LLM is configured (`triage init --llm-port`); the app cannot answer questions.");
+    if config.llm_port.is_none() && config.llm_model.is_none() {
+        frontend.say("No local model is set up; the app cannot answer questions.");
     }
 
     frontend.say("Starting the coding sandbox ...");
@@ -610,6 +610,7 @@ mod tests {
             control_port: port,
             ui_port: port,
             llm_port: None,
+            llm_model: None,
             coding_model: None,
             grants: Vec::new(),
         };

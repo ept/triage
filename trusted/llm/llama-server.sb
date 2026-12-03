@@ -10,7 +10,8 @@
 ;;   * no reading of anything under /Users apart from the model directory;
 ;;   * no starting of other programs.
 ;;
-;; Use it through `run-llm.sh`, which fills in the parameters.
+;; Use it through `run-llm.sh`, which fills in the parameters. The wrapper app has this file
+;; built in, and fills in the parameters itself (wrapper/src/model.rs).
 
 (version 1)
 (allow default)

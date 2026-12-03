@@ -20,9 +20,13 @@ pub struct HostConfig {
     pub control_port: u16,
     #[serde(default = "default_ui_port")]
     pub ui_port: u16,
-    /// Port of the local LLM server on this machine.
+    /// Port of a local LLM server on this machine that the user starts by hand.
     #[serde(default)]
     pub llm_port: Option<u16>,
+    /// The model file that the wrapper app gives to the model server which it starts itself
+    /// (on a port of its own choosing). Without one, the server is started by hand.
+    #[serde(default)]
+    pub llm_model: Option<PathBuf>,
     /// Model for the coding agent; the agent's default if not set.
     #[serde(default)]
     pub coding_model: Option<String>,

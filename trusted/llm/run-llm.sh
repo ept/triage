@@ -7,6 +7,10 @@
 # Keychain (macOS may ask you to allow that), unless the environment variable
 # TRIAGE_LLM_API_KEY is set. Tell the host tool the port with `triage init --llm-port`.
 #
+# The Email Triage application (the wrapper) starts the server by itself, in the same sandbox
+# and with the same options (wrapper/src/model.rs; a test there compares the options with the
+# ones below, so change both together). This script is for `triage up`, and for trying a model.
+#
 # Part of the trusted base. NOTE: this script and the sandbox profile have not yet been tested
 # on macOS; check the server's output for sandbox violations the first time you use it.
 set -eu

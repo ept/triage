@@ -40,7 +40,7 @@ enum Request {
 
 /// Decodes the fields of a submitted form (`a=b&c=d`, with `+` for a space and `%xx` for
 /// other bytes). Anything that is not well-formed, or not text, is no form at all.
-fn decode(query: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn decode(query: &str) -> Option<Vec<(String, String)>> {
     fn part(text: &str) -> Option<String> {
         let mut bytes = Vec::with_capacity(text.len());
         let mut rest = text.as_bytes();
@@ -75,7 +75,7 @@ fn decode(query: &str) -> Option<Vec<(String, String)>> {
 }
 
 /// Writes text so that it can stand in an address as the value of a field.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -216,7 +216,7 @@ fn entry_of(account: &Value) -> Entry {
     }
 }
 
-const STYLE: &str = "<style>
+pub(crate) const STYLE: &str = "<style>
 table { border-collapse: collapse; width: 100%; margin: 0 0 16px; }
 th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid GrayText;
          overflow-wrap: break-word; }
