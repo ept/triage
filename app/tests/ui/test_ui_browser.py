@@ -401,6 +401,59 @@ def test_policy_view(ui: Session) -> None:
     ui.assert_clean()
 
 
+def test_the_policy_is_applied_to_the_inbox_from_the_policy_view(ui: Session) -> None:
+    page = ui.open("#policy")
+    editor = page.locator("#policy-text")
+    button = page.locator("#policy-apply")
+    hint = page.locator("#policy-apply-hint")
+    expect(editor).to_have_value("Archive newsletters after a week.\nFlag nothing.\n")
+    expect(button).to_be_enabled()
+    expect(hint).to_have_text("")
+
+    # What is applied is the saved policy: not while there are changes that are not saved.
+    editor.fill("Delete newsletters.\n")
+    expect(button).to_be_disabled()
+    expect(hint).to_have_text("Save your changes first.")
+    page.locator("#policy-save").click()
+    expect(button).to_be_enabled()
+    expect(hint).to_have_text("")
+
+    # It happens in a conversation of its own, which is shown.
+    button.click()
+    expect(page.locator("#view-chat")).to_be_visible()
+    expect(page.locator("#view-policy")).to_be_hidden()
+    expect(page.locator(".item-user .bubble")).to_have_text(
+        "Apply my policy to the messages in my inbox."
+    )
+    expect(page.locator(".tool-line")).to_contain_text("Applied the policy")
+    expect(page.locator(".item-assistant .markdown")).to_have_text(
+        "One newsletter went to the trash."
+    )
+    expect(page.locator(".item")).to_have_count(3)
+    expect(page.locator("#composer-send")).to_have_text("Send")
+    assert page.url.endswith("#chat/2")
+    # The request says what it is, so that the model does not have to find out.
+    assert ui.backend.seen("POST", "/api/conversations/2/messages") == [
+        {"text": "Apply my policy to the messages in my inbox.", "apply_policy": True}
+    ]
+    # An ordinary message in the same conversation is sent without that.
+    box = page.locator("#composer-text")
+    box.fill("What is new?")
+    box.press("Enter")
+    expect(page.locator(".item-user .bubble")).to_have_count(2)
+    assert ui.backend.seen("POST", "/api/conversations/2/messages")[1] == {"text": "What is new?"}
+    ui.assert_clean()
+
+
+def test_without_a_policy_there_is_nothing_to_apply(ui: Session) -> None:
+    ui.backend.policy_text = ""
+    page = ui.open("#policy")
+    expect(page.locator("#policy-text")).to_have_value("")
+    expect(page.locator("#policy-apply")).to_be_disabled()
+    expect(page.locator("#policy-apply-hint")).to_have_text("There is no policy yet.")
+    ui.assert_clean()
+
+
 def test_accepting_a_proposal_in_the_policy_view_updates_the_editor(ui: Session) -> None:
     page = ui.open("#policy")
     page.locator("#policy-proposals").get_by_role("button", name="Accept").click()

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -48,9 +49,9 @@ class Setup:
             "work", "INBOX", make_message(**kwargs), internal_date=kwargs["date"]
         )
 
-    def chat(self, conversation: int, text: str) -> list[tuple[str, dict[str, Any]]]:
+    def chat(self, conversation: int, text: str, **more: Any) -> list[tuple[str, dict[str, Any]]]:
         response = self.http.post(
-            f"/api/conversations/{conversation}/messages", json={"text": text}
+            f"/api/conversations/{conversation}/messages", json={"text": text, **more}
         )
         assert response.status_code == 200, response.text
         assert response.headers["content-type"].startswith("text/event-stream")
@@ -735,6 +736,44 @@ def test_settings(setup: Setup) -> None:
     assert setup.http.get("/api/settings").json() == changed.json()
     zone = setup.http.put("/api/settings", json={"time_zone": "Europe/London"})
     assert zone.json() == {"apply_policy_automatically": True, "time_zone": "Europe/London"}
+
+
+def test_the_policy_is_applied_to_the_inbox_when_the_button_asks_for_it(setup: Setup) -> None:
+    # The request comes with apply_policy: nothing is asked of the step that sorts requests,
+    # every message of the inbox is put before the model with the policy, and it does not
+    # matter that the policy is not applied to new mail automatically.
+    assert setup.app.settings.get().apply_policy_automatically is False
+    setup.app.policy.save("Delete invoices.\n", author="user")
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    inbox = len(setup.app.store.search("", folder="INBOX", limit=50))
+    assert inbox >= 1
+
+    def model(request: Mapping[str, Any]) -> Any:
+        messages = request["messages"]
+        system = messages[0]["content"]
+        if "one at a time" not in system:
+            return "The invoice is in the trash."
+        assert "<policy>\nDelete invoices.\n</policy>" in system
+        shown = messages[1]["content"]
+        if messages[-1]["role"] == "tool" or "Invoice" not in shown:
+            return "Skipped"
+        handle = re.search(r"\[(m\d+)\]", shown).group(1)  # type: ignore[union-attr]
+        return Call("move_messages", {"ids": [handle], "destination": "trash"})
+
+    setup.scripted.default = model
+    setup.scripted.route = {"about": "app"}
+    request = "Apply my policy to the messages in my inbox."
+    events = setup.chat(conversation, request, apply_policy=True)
+    assert setup.scripted.route_requests == []
+    tools = [data["tool"]["summary"] for kind, data in events if kind == "item" and data["tool"]]
+    assert tools[-1].startswith(f"Applied the policy: went through {inbox} message")
+    assert len(setup.fake.folder("work", "Trash").messages) == 1
+    assert len(setup.fake.folder("work", "INBOX").messages) == inbox - 1
+    assert events[-1][0] == "done"
+    # Only the value true asks for it.
+    setup.scripted.route = {"each": False}
+    setup.chat(conversation, request, apply_policy="yes")
+    assert len(setup.scripted.route_requests) == 1
 
 
 def test_policy_is_applied_automatically_only_when_switched_on(setup: Setup) -> None:

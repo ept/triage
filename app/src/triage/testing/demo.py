@@ -3,7 +3,8 @@
     uv run python -m triage.testing.demo --port 8765
 
 Nothing here touches a mail server or a real model: the gateway is the in-memory fake with a
-few synthetic messages, and the "model" follows a handful of fixed rules. There is no wrapper
+few synthetic messages, and the "model" follows a handful of fixed rules (applying the policy
+to the inbox, whatever the policy says, moves the newsletter to the archive). There is no wrapper
 app and no coding agent either: a request for a change to the app is approved by itself after
 a few seconds (or refused, if it contains the word "refuse"), and answered by a few fixed
 lines.
@@ -38,6 +39,14 @@ def pretend_model(request: Mapping[str, Any]) -> Reply:
     """Decide what the pretend model does next, from the last message it was shown."""
     messages = request["messages"]
     last = messages[-1]
+    if "one at a time" in str(messages[0].get("content", "")):
+        # Many messages are gone through, each on its own (a request about every message of
+        # a kind, or the policy applied to the inbox): newsletters go to the archive.
+        shown = str(messages[1].get("content", ""))
+        if last["role"] == "tool" or "newsletter" not in shown.lower():
+            return "Skipped"
+        handle = shown.split("[", 1)[1].split("]", 1)[0]
+        return Call("move_messages", {"ids": [handle], "destination": "archive"})
     if request.get("response_format"):
         return (
             '{"summary": "A synthetic message for the demonstration.", "category": "work", '
@@ -45,6 +54,9 @@ def pretend_model(request: Mapping[str, Any]) -> Reply:
         )
     if last["role"] == "tool":
         content = str(last["content"])
+        if content.startswith("Looked at "):
+            # The report on a job that went through many messages.
+            return "Done. " + " ".join(content.split("<search-results>")[0].split())
         if "<search-results>" in content:
             handles = [part.split("]")[0] for part in content.split("[")[1:4]]
             asked = _asked(messages)

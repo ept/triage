@@ -1,6 +1,7 @@
 // The policy view: the user's rules for their email, proposals to change them, and history.
 
 import { api } from "./api.js";
+import { applyPolicyToInbox } from "./chat.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
 import { attempt, proposalView } from "./shared.js";
@@ -20,6 +21,13 @@ function setSaved(text, updated) {
 
 function updateSaveButton() {
   byId("policy-save").disabled = !isDirty();
+  // What is applied is the policy as it is saved, so there has to be one, and no changes
+  // that are not saved yet.
+  const missing = savedText.trim() === "";
+  byId("policy-apply").disabled = missing || isDirty();
+  byId("policy-apply-hint").textContent = isDirty()
+    ? "Save your changes first."
+    : missing ? "There is no policy yet." : "";
 }
 
 async function loadHistory() {
@@ -99,6 +107,7 @@ export function initPolicy() {
       await loadPolicy();
     }
   });
+  byId("policy-apply").addEventListener("click", () => attempt(applyPolicyToInbox));
   byId("policy-version-close").addEventListener("click", () => {
     byId("policy-version").hidden = true;
   });

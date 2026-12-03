@@ -112,10 +112,12 @@ export const api = {
 
   /**
    * Sends a chat message and reads the streamed answer. `onEvent(name, data)` is called for
-   * every event, with `data` parsed. Resolves when the stream ends.
+   * every event, with `data` parsed. Resolves when the stream ends. With `applyPolicy`, the
+   * message is the request to apply the policy to the inbox, made with the button for it.
    */
-  async sendMessage(id, text, onEvent, signal) {
-    const response = await send("POST", `api/conversations/${segment(id)}/messages`, { text }, signal);
+  async sendMessage(id, text, onEvent, { applyPolicy = false, signal } = {}) {
+    const body = applyPolicy ? { text, apply_policy: true } : { text };
+    const response = await send("POST", `api/conversations/${segment(id)}/messages`, body, signal);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const parser = new EventStreamParser();

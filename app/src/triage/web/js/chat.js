@@ -223,7 +223,7 @@ async function stop() {
   }
 }
 
-async function submit(text) {
+async function submit(text, { applyPolicy = false } = {}) {
   if (busy) return;
   setBusy(true);
   byId("chat-empty")?.remove();
@@ -283,7 +283,7 @@ async function submit(text) {
         endStream();
         appendError(data.message || "Something went wrong.");
       }
-    });
+    }, { applyPolicy });
   } catch (error) {
     if (error.name !== "AbortError") appendError(error.message);
   } finally {
@@ -295,6 +295,22 @@ async function submit(text) {
     onConversationChanged(conversationId);
     byId("composer-text").focus();
   }
+}
+
+// What the button of the policy view asks for, in the user's place.
+const APPLY_POLICY = "Apply my policy to the messages in my inbox.";
+
+/**
+ * Applies the policy to the mail that is in the inbox, in a conversation of its own, where
+ * the user can follow it and stop it. The conversation is made and shown before the address
+ * changes, so that switching to the chat view does not load it a second time.
+ */
+export async function applyPolicyToInbox() {
+  if (busy) throw new Error("The assistant is still busy with another question.");
+  const created = await api.newConversation();
+  await showConversation(created.id);
+  location.hash = `#chat/${encodeURIComponent(created.id)}`;
+  submit(APPLY_POLICY, { applyPolicy: true });
 }
 
 /** Fills the list of conversations in the sidebar. */

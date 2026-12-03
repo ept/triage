@@ -464,6 +464,28 @@ def test_applying_the_policy_puts_each_message_before_the_model_with_the_policy(
     assert "left 3 alone because no rule of the policy applies to them." in report
 
 
+def test_the_button_applies_the_policy_without_asking_what_is_meant(setup: Setup) -> None:
+    # The policy view has a button for this. What it asks for is known, so the step that
+    # sorts requests is not asked: here it would have taken the request for something else.
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "The minutes are in the trash.")
+    model.one = by_policy  # type: ignore[method-assign]
+    setup.scripted.route = {"about": "app"}
+    request = "Apply my policy to the messages in my inbox."
+    events = list(setup.agent.reply(setup.conversation, request, apply_policy=True))
+
+    assert setup.scripted.route_requests == []
+    assert len(setup.fake.folder("work", "Trash").messages) == 5
+    assert len(setup.fake.folder("work", "Drafts").messages) == 0
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+    call = model.seen["main"][0]["messages"][-2]["tool_calls"][0]["function"]
+    assert json.loads(call["arguments"]) == {"apply_policy": True, "folder": "inbox"}
+    assert [item["text"] for item in setup.items() if item["role"] == "user"] == [request]
+    # Without the button's word, the same sentence goes through the sorting step.
+    setup.say(request)
+    assert len(setup.scripted.route_requests) == 1
+
+
 def test_the_model_can_ask_for_the_policy_to_be_applied_itself(setup: Setup) -> None:
     # The step that sorts requests did not recognise this one; the model did.
     setup.policy.save(POLICY, author="user")

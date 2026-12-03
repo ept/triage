@@ -447,6 +447,13 @@ READING_TOOL_NAMES = frozenset({"search_mail", "read_message", "read_attachment"
 BATCH_TOOL_NAMES = frozenset(BATCH_ACTIONS.values())
 # Applying the policy to messages that are already there: what a rule may ask for.
 POLICY_BATCH_TOOL_NAMES = BATCH_TOOL_NAMES | {"do_later"}
+#: The call that applies the policy to the mail in the inbox, as the step that sorts requests
+#: makes it for "apply my policy to the inbox". The interface has a button that asks for it.
+POLICY_TO_INBOX = ToolCall(
+    id="route",
+    name="process_messages",
+    arguments=json.dumps({"apply_policy": True, "folder": "inbox"}),
+)
 
 BATCH_PROMPT = """\
 You are the assistant built into Email Triage, an app that helps {user} deal with their email. \
@@ -716,8 +723,15 @@ class Agent:
 
     # -- one turn of the conversation ----------------------------------------------------
 
-    def reply(self, conversation_id: int, text: str) -> Iterator[AgentEvent]:
-        """Handle a message from the user. Yields what the interface should show."""
+    def reply(
+        self, conversation_id: int, text: str, *, apply_policy: bool = False
+    ) -> Iterator[AgentEvent]:
+        """Handle a message from the user. Yields what the interface should show.
+
+        With ``apply_policy`` the message is the user's request to apply their policy to the
+        mail that is in the inbox, made with the button for it. What kind of request it is
+        need not be found out then, so the step that sorts requests is left out.
+        """
         text = text.strip()
         if not text:
             yield AgentEvent("error", {"message": "The message is empty."})
@@ -729,7 +743,8 @@ class Agent:
             self.chats.set_title(conversation_id, _one_line(text, 60))
         yield AgentEvent("item", user_item.to_json())
         try:
-            yield from self._run(conversation_id, text, first_call=self._route(text))
+            first_call = POLICY_TO_INBOX if apply_policy else self._route(text)
+            yield from self._run(conversation_id, text, first_call=first_call)
         except LlmLoadingError:
             yield AgentEvent(
                 "error",

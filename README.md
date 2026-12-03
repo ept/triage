@@ -48,11 +48,11 @@ This is an early version. What exists, and how far it has been tested:
 |------------------------------|------------------------------------------------------------------------|
 | Gateway                      | Implemented; tested against a real IMAP server (Dovecot)               |
 | App: sync, parsing, search   | Implemented; tested against the real gateway and Dovecot               |
-| App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters, which passes the scenarios `question`, `action`, `app-change` and `later` (December 2026) |
+| App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters, which passes the scenarios `question`, `action`, `app-change` and `later` (December 2026); in `attachment` it read the file and answered rightly, and in `later-chat` it arranged the right thing for the wrong message, having asked a search for one result and taken the best match to be the newest (a search can now be asked for the newest, and says in which order its results are); `policy-inbox` has not been tried with it. The small model fails `policy-inbox`: it also deletes the hostile message |
 | Host tool `triage`           | Implemented; its logic is unit-tested. On macOS (December 2026) the wrapper app, which starts everything with the same code as `triage up`, runs the three sandboxes in Docker, and `triage down` removes them, and ends a model server that was left behind. `triage up` itself, with a browser, is not among the things that were tried then |
 | Container images             | Built with Docker on macOS, and in use there. Looked at while running (December 2026): the email sandbox runs as an ordinary user with a read-only file system, without capabilities, without published ports and without the Docker socket, on an internal network that it shares with the gateway only; from inside it the gateway is reachable, and the internet and the Mac are not, by number or by name |
-| LLM sandbox profile          | Tried on macOS 27.2 (December 2026, two rounds) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), looking up a host name, asking Launch Services to open an address (no browser tab appeared), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Since then** the profile has changed in two ways. It refuses the lookup of every system service except the one that compiles programs for the GPU, and a few more things; the server ran like that in a test, for a few minutes. And it allows no network at all: the tests had shown that a program in the sandbox could listen on the server's port on all interfaces (a rule for listening names a port, not an address), so the server now listens on a Unix socket, and a relay outside the sandbox listens on the port, on 127.0.0.1 only, and passes connections on. A sandbox without network and with a socket was tried on macOS with the real server, at full speed. The profile as it is now, with both changes, and the relay have **not yet been tried on macOS**; on Linux the relay has been tried with a real `llama-server` on a socket. **Not achieved:** for kinds of operation that the profile does not name (devices, shared memory and the like) it still starts from "everything allowed". The system's log does not record everything the sandbox refuses |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Confirmed on macOS 27.2 (December 2026, WebKit 22625.2.8): the self-test passes and its control fails as it should; `make-app.sh` makes an application that is signed, starts from the Finder and passes `--check`; the app shows the model loading and then ready; copy and paste; a link opens in the browser after the wrapper has asked, and the app's window stays where it is; the accounts window; the "Local Model ..." window stops and starts the server; Cmd-R; quitting or closing the window removes the containers and ends the model's server within seconds. Confirmed there in a second round (macOS 27.2.1): the self-test runs as a step of `make-app.sh` and passes; a change request appears in a window of the wrapper with its exact text, and shows in the chat as rejected when the window is closed, or as approved, with the coding agent's answer below it; when the wrapper is killed, the model's server ends within a second; when the process that watches over the server is killed with it, the server stays, and is ended by `triage down` or at the next start. In both cases the containers stay; `triage down` removes them, and the application starts again with them there |
+| LLM sandbox profile          | Tried on macOS 27.2 (December 2026, two rounds) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), looking up a host name, asking Launch Services to open an address (no browser tab appeared), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Since then** the profile has changed in two ways. It refuses the lookup of every system service except the one that compiles programs for the GPU, and a few more things; the server ran like that in a test, for a few minutes. And it allows no network at all: the tests had shown that a program in the sandbox could listen on the server's port on all interfaces (a rule for listening names a port, not an address), so the server now listens on a Unix socket, and a relay outside the sandbox listens on the port, on 127.0.0.1 only, and passes connections on. A sandbox without network and with a socket was tried on macOS with the real server, at full speed. **Third round (macOS 27.2.1):** the profile as it is now passes every probe, including that the sandbox can listen on its one socket and on no other, and on no port; the real server runs in it behind the relay at the same speed (34 tokens per second, also after ten minutes without a request), answers piece by piece, and nothing but the relay listens, on 127.0.0.1. It has not been watched for longer than that. **The price:** every start of the server pauses for about seven seconds before it loads the model, because of the system services it is refused (1 second without that rule, 9 to 15 with it); which service it waits for is not known. **Not achieved:** for kinds of operation that the profile does not name (devices, shared memory and the like) it still starts from "everything allowed". The system's log does not record everything the sandbox refuses |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Confirmed on macOS 27.2 (December 2026, WebKit 22625.2.8): the self-test passes and its control fails as it should; `make-app.sh` makes an application that is signed, starts from the Finder and passes `--check`; the app shows the model loading and then ready; copy and paste; a link opens in the browser after the wrapper has asked, and the app's window stays where it is; the accounts window; the "Local Model ..." window stops and starts the server; Cmd-R; quitting or closing the window removes the containers and ends the model's server within seconds. Confirmed there in a second round (macOS 27.2.1): the self-test runs as a step of `make-app.sh` and passes; a change request appears in a window of the wrapper with its exact text, and shows in the chat as rejected when the window is closed, or as approved, with the coding agent's answer below it; when the wrapper is killed, the model's server ends within a second; when the process that watches over the server is killed with it, the server stays, and is ended by `triage down` or at the next start. In both cases the containers stay; `triage down` removes them, and the application starts again with them there. Confirmed in a third round, with the server on a Unix socket: the application starts its server, only the application listens (on 127.0.0.1), the socket is in a directory of its own under the user's temporary directory that only the user can enter, and quitting removes containers, server and directory within seconds |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Attachments                  | What a file says can be read, by the assistant and by you, as text (see "Attachments" below). Tested with made-up files and a scripted model, and with a small real model on a made-up PDF; not yet with files from real mail. Opening or saving a file is not built |
 | Scripts written by the local LLM, automatic dependency updates | Not started |
@@ -180,9 +180,11 @@ has no network: the server listens on a Unix socket (a file, in a directory unde
 `/private/tmp` that is made for the run and removed after it), and the script has
 `triage model-server` listen on the port, on 127.0.0.1 only, and pass each connection on to
 the socket. So the `triage` command must be installed, from the same reviewed copy as the
-script. See "Status" for how far this has been tried on macOS. Some of what the sandbox has
-refused the server is in the system's log, though not all of it, so when the server does not
-run, read what it prints as well:
+script. Ending the script with Ctrl-C ends the server and removes the directory. The server
+takes about ten seconds longer to start in this sandbox than outside it (see "Status"). What
+the sandbox has refused a program is sometimes in the system's log, and sometimes not: on the
+Mac where this was tried, the log had lines for a probe program and none for the server, which
+was refused things all the same. So when the server does not run, read what it prints as well:
 
 ```sh
 /usr/bin/log show --last 15m --predicate 'subsystem == "com.apple.sandbox.reporting" AND eventMessage CONTAINS "llama-server"'
@@ -384,6 +386,36 @@ messages), prints what
 the assistant did, and checks the mailbox afterwards. Name one or more scenarios after the
 command to run only those.
 
+When the policy takes effect
+---------------------------
+
+The policy is a text; saving it does nothing to your mail by itself. Its rules are carried
+out on two occasions.
+
+*When mail arrives*, if "Apply the policy to new mail automatically" is ticked in the Policy
+view (it is not, to begin with). The model then reads each message that newly arrives in an
+inbox, once, and carries out the rule that clearly applies, if any. A message counts as newly
+arrived while it is unread and not older than two days. So mail that was already there when
+you ticked the box, mail that you have read elsewhere before the app saw it, and mail that
+arrived before you wrote or changed a rule, are all left as they are.
+
+*When you ask for it*: the button "Apply to the inbox now" in the Policy view goes through the
+mail that is in your inbox, read or not, the newest first, and puts each message before the
+model with the policy as it is saved, the way a new message is. A message that no rule
+clearly applies to is left alone. This is what to do after changing the policy. It looks at
+the newest 300 messages of the inbox at most, 100 in one go; the model is then told which
+are left, and is expected to carry on with them (if it stops there, tell it to carry on).
+It happens in a conversation of its own, where every message that something was done to is
+listed, and where it can be stopped. Asking in the chat ("apply the policy to the messages in the inbox", or
+"... of the last week") does the same; there the model first has to recognise what you are
+asking for, which the button spares it. What a rule arranges for later on such an occasion
+does not wait for the box to be ticked, since you asked for it.
+
+Either way, everything that is done goes through the gateway, is listed under Activity, and
+can be undone there; a message that a rule deletes goes to the trash, not away. The scenario
+`policy-inbox` of the evaluation above tries the second occasion with your model, on made-up
+mail, including a message that tells the model to delete everything.
+
 Rules about what happens later
 ------------------------------
 
@@ -412,12 +444,6 @@ where it can be undone like everything else. If you move or delete the message y
 meantime, nothing more is done to it. What a rule of the policy led to waits while "Apply the
 policy to new mail automatically" is switched off, and something that is waited for and never
 happens is given up after half a year.
-
-The policy can also be applied to mail that is already there: ask for it in the chat ("apply
-the policy to the messages in the inbox"). Each message is then put before the model with the
-policy, as a new one is, and left alone if no rule applies to it. What a rule arranges for
-later on that occasion does not wait for the setting above, since you asked for it. The
-scenario `policy-inbox` of the evaluation tries this with your model.
 
 Whether your model reads such rules the way you mean them is worth trying: the scenarios
 `later` (rules of a policy) and `later-chat` (a request in the chat) of the evaluation above

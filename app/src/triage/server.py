@@ -524,8 +524,11 @@ class App:
             raise Problem(400, "bad_request", "The message is too long.")
         if self.chats.conversation(conversation_id) is None:
             raise Problem(404, "not_found", "There is no such conversation.")
+        # The button "Apply to the inbox now" sends its request with this: then it is known
+        # what is asked for, and the model is not asked to find out.
+        apply_policy = body.get("apply_policy") is True
         return StreamingResponse(
-            self._reply_stream(conversation_id, text),
+            self._reply_stream(conversation_id, text, apply_policy=apply_policy),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
@@ -536,7 +539,9 @@ class App:
             self.agent.stop()
         return JSONResponse({})
 
-    def _reply_stream(self, conversation_id: int, text: str) -> Iterator[bytes]:
+    def _reply_stream(
+        self, conversation_id: int, text: str, *, apply_policy: bool = False
+    ) -> Iterator[bytes]:
         def frame(kind: str, data: Mapping[str, Any]) -> bytes:
             return f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode()
 
@@ -545,7 +550,7 @@ class App:
             yield frame("done", {})
             return
         try:
-            for event in self.agent.reply(conversation_id, text):
+            for event in self.agent.reply(conversation_id, text, apply_policy=apply_policy):
                 yield frame(event.kind, event.data)
         except Exception:
             logger.exception("the assistant failed")

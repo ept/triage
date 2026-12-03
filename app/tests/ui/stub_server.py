@@ -407,11 +407,33 @@ class StubBackend:
             "pending_policy_proposals": int(self.proposal["state"] == "pending"),
         }  # fmt: skip
 
-    def reply_events(self, conversation: dict[str, Any], text: str) -> list[tuple[str, Any]]:
+    def reply_events(
+        self, conversation: dict[str, Any], text: str, apply_policy: bool = False
+    ) -> list[tuple[str, Any]]:
         """The events of the streamed answer to a chat message."""
         user = self._item("user", text)
         conversation["items"].append(user)
         events: list[tuple[str, Any]] = [("item", user)]
+        if apply_policy:
+            # The button of the policy view: the policy is applied to the inbox.
+            done = self._item(
+                "tool",
+                "",
+                tool={
+                    "name": "process_messages",
+                    "summary": self.t("Applied the policy: went through 12 messages"),
+                    "ok": True,
+                },
+            )
+            final = self._item("assistant", self.t("One newsletter went to the trash."))
+            conversation["items"] += [done, final]
+            return [
+                *events,
+                ("progress", {"text": self.t("Message 1 of 12")}),
+                ("item", done),
+                ("item", final),
+                ("done", {}),
+            ]
         if "fail" in text:
             events.append(("error", {"message": self.t("The local model is not available.")}))
             return events
@@ -604,7 +626,10 @@ class _Handler(BaseHTTPRequestHandler):
                 b.stop_requested = True
                 self._json({})
             case ("POST", ["api", "conversations", cid, "messages"]):
-                self._stream(b.reply_events(b.conversations[int(cid)], str(body["text"])))
+                events = b.reply_events(
+                    b.conversations[int(cid)], str(body["text"]), body.get("apply_policy") is True
+                )
+                self._stream(events)
             case ("GET", ["api", "messages", key]):
                 self._json(b.messages[key])
             case ("GET", ["api", "messages", key, "attachments", number, "text"]):

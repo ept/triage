@@ -102,7 +102,19 @@
         <p class="hint">
           When this is on, the model on this computer reads each new message that arrives in
           your inbox and carries out the rule that applies, if any. What it did appears in the
-          conversation “Automatic actions” and under Activity, where it can be undone.
+          conversation “Automatic actions” and under Activity, where it can be undone. Each
+          message is looked at once, when it arrives: mail that is already there is not gone
+          through again when you change the policy.
+        </p>
+        <div class="row">
+          <button type="button" id="policy-apply">Apply to the inbox now</button>
+          <span id="policy-apply-hint" class="hint"></span>
+        </div>
+        <p class="hint">
+          Goes through the mail that is in your inbox now, the newest 300 messages at most, and
+          carries out the rules of the policy as it is saved. This happens in a new
+          conversation, where you can follow it and stop it; what it did can be undone under
+          Activity. It works whether or not the box above is ticked.
         </p>
         <h3>Earlier versions</h3>
         <ul id="policy-history" class="plain-list"></ul>
