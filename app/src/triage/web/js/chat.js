@@ -1,6 +1,7 @@
 // The chat view: a conversation with the model that runs on this computer.
 
 import { api } from "./api.js";
+import { onCodingNews, outcomeOf, stateOf } from "./coding.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
 import { renderMarkdown } from "./markdown.js";
@@ -11,6 +12,12 @@ let conversationId = null;
 let busy = false;
 // Message handle ("m3") -> card, for every message mentioned in this conversation.
 const handles = new Map();
+// Request id -> the request to the coding agent, for every one shown in this conversation.
+const requests = new Map();
+// How long after a request was made its silence is worth a line. The agent's output is kept
+// only while everything runs: of an old request nothing may be known any more, and that is
+// not the same as the agent not having said anything yet.
+const AWAITED_FOR = 15 * 60 * 1000;
 // Called when the conversation changes, so that the address bar and the sidebar can follow.
 let onConversationChanged = () => {};
 
@@ -58,6 +65,31 @@ function messageLink(card, text) {
     text,
     on: { click: () => openMessage(card.key) },
   });
+}
+
+/**
+ * A request to the coding agent as it stands now: approved or not, and what the agent has
+ * made of it. The conversation itself only knows how things stood when it was loaded.
+ */
+function requestCard(request) {
+  const state = stateOf(request.id) ?? request.state;
+  const awaited = Date.now() - new Date(request.time).getTime() < AWAITED_FOR;
+  const outcome = outcomeOf(request.id) ?? (awaited ? null : undefined);
+  const card = changeRequestView({ ...request, state }, outcome);
+  card.dataset.shown = JSON.stringify([state, outcome]);
+  return card;
+}
+
+/** Brings the requests shown in the conversation up to date. */
+function refreshRequests() {
+  const stick = nearBottom();
+  for (const card of items().querySelectorAll(".change-request")) {
+    const request = requests.get(card.dataset.request);
+    if (!request) continue;
+    const current = requestCard(request);
+    if (current.dataset.shown !== card.dataset.shown) card.replaceWith(current);
+  }
+  if (stick) scrollToBottom();
 }
 
 function cardList(cards) {
@@ -108,7 +140,11 @@ function renderItem(item) {
       cards.length === 1 ? messageLink(cards[0], "Show the message") : null));
   }
 
-  if (item.change_request) node.append(changeRequestView(item.change_request));
+  if (item.change_request) {
+    const request = { ...item.change_request, time: item.time };
+    requests.set(request.id, request);
+    node.append(requestCard(request));
+  }
   if (item.policy_proposal) node.append(proposalView(item.policy_proposal));
   if (item.time && item.role !== "tool" && item.role !== "notice") {
     node.append(el("div", { class: "item-time", text: formatTime(item.time) }));
@@ -146,6 +182,7 @@ function showEmpty() {
 export async function showConversation(id) {
   conversationId = id;
   handles.clear();
+  requests.clear();
   if (id === null) {
     showEmpty();
     byId("chat-heading").textContent = "New conversation";
@@ -304,5 +341,6 @@ export function initChat() {
       form.requestSubmit();
     }
   });
+  onCodingNews(refreshRequests);
   showEmpty();
 }

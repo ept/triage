@@ -8,7 +8,7 @@ import { api } from "./api.js";
 import {
   currentConversation, initChat, refreshConversations, setConversationListener, showConversation,
 } from "./chat.js";
-import { initCoding, startCoding, stopCoding } from "./coding.js";
+import { initCoding } from "./coding.js";
 import { byId } from "./dom.js";
 import { initPolicy, loadPolicy } from "./policy.js";
 import { clearError } from "./shared.js";
@@ -35,9 +35,6 @@ async function route() {
     if (button.dataset.view === view) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
-
-  if (view === "coding") startCoding();
-  else stopCoding();
 
   if (view === "chat") {
     const wanted = conversation === undefined ? null : conversation;

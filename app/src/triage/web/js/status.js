@@ -1,6 +1,7 @@
 // The status area in the sidebar, notices, and the badges on the navigation.
 
 import { api } from "./api.js";
+import { noteRequestStates } from "./coding.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
 import { attempt } from "./shared.js";
@@ -151,6 +152,9 @@ function setBadge(id, count) {
 }
 
 function render(status) {
+  // A request is decided in the window outside this page. The views that show requests hear
+  // of it here, and not only when the coding agent next says something.
+  noteRequestStates(status.change_requests);
   const sync = shownSync(status.sync);
   clear(byId("status-body")).append(accountsView(status, sync), syncView(sync), llmView(status.llm));
   byId("sync-now").disabled = sync?.state === "running";

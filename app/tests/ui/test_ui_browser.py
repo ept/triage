@@ -507,6 +507,112 @@ def test_coding_agent_view(ui: Session) -> None:
     ui.assert_clean()
 
 
+def _coding_event(seq: int, kind: str, text: str, request: str = "cr-2") -> dict[str, object]:
+    return {
+        "seq": seq,
+        "time": "2026-11-25T10:00:00+00:00",
+        "request_id": request,
+        "kind": kind,
+        "text": text,
+    }
+
+
+def test_a_request_in_the_chat_shows_what_became_of_it(ui: Session) -> None:
+    # A request made in the chat is approved in a window outside the page, and answered some
+    # time later. Whoever made it is looking at the chat, so that is where both must show.
+    ui.page.clock.set_fixed_time("2026-11-25T09:31:00+00:00")  # the request was made at 9:30
+    page = ui.open("#chat/1")
+    request = page.locator("#chat-items .change-request")
+    expect(request.locator(".state")).to_have_text("waiting for approval")
+    expect(request.locator(".request-outcome")).to_have_count(0)
+
+    ui.backend.change_requests[1]["state"] = "approved"
+    expect(request.locator(".state")).to_have_text("approved")
+    expect(request).to_contain_text("It was sent to the coding agent.")
+    outcome = request.locator(".request-outcome")
+    expect(outcome).to_contain_text("Nothing from the coding agent yet.")
+
+    # While the agent works, the last thing it said or did; as text, whatever it looks like.
+    ui.backend.coding_events.append(_coding_event(5, "status", "Read: /workspace/app/mime.py"))
+    expect(outcome).to_contain_text("The coding agent is working")
+    expect(outcome.locator(".coding-text")).to_have_text("Read: /workspace/app/mime.py")
+    ui.backend.coding_events.append(_coding_event(6, "text", "Looking at **the parser**. " * 20))
+    expect(outcome.locator(".coding-text")).to_contain_text("Looking at **the parser**.")
+    expect(outcome.locator(".coding-text")).to_contain_text("…")
+    expect(outcome.locator("strong")).to_have_count(0)
+
+    # A question is to be answered where the agent's output is.
+    ui.backend.coding_events.append(_coding_event(7, "question", "Is no date all right?"))
+    expect(outcome).to_contain_text("The coding agent asks:")
+    expect(outcome.locator(".coding-text")).to_have_text("Is no date all right?")
+    expect(outcome.locator(".request-more")).to_have_text("Reply under App changes")
+
+    # Its answer, and what became of the app.
+    ui.backend.coding_events.append(_coding_event(8, "status", "Edit: /workspace/app/mime.py"))
+    ui.backend.coding_events.append(
+        _coding_event(9, "done", "An empty Date header is now read as no date.")
+    )
+    ui.backend.coding_events.append(
+        _coding_event(10, "status", "The app was updated (triage-app:8).")
+    )
+    expect(outcome).to_contain_text("The coding agent's answer")
+    expect(outcome.locator(".coding-text")).to_have_text(
+        "An empty Date header is now read as no date."
+    )
+    expect(outcome.locator(".request-result")).to_have_text("The app was updated (triage-app:8).")
+    expect(outcome).not_to_contain_text("Edit: /workspace")
+
+    # Coming back to the conversation later shows the same.
+    page.locator("#nav .nav-item[data-view=activity]").click()
+    page.locator("#nav .nav-item[data-view=chat]").click()
+    expect(outcome.locator(".request-result")).to_have_text("The app was updated (triage-app:8).")
+
+    outcome.locator(".request-more").click()
+    expect(page.locator("#view-coding")).to_be_visible()
+    expect(page.locator("#coding-output .coding-event")).to_have_count(10)
+    ui.assert_clean()
+
+
+def test_an_old_request_does_not_claim_that_the_agent_is_yet_to_answer(ui: Session) -> None:
+    # What the agent said is kept only while everything runs. Of a request that was approved
+    # long ago, nothing may be known any more; that is not "nothing yet".
+    ui.backend.change_requests[1]["state"] = "approved"
+    page = ui.open("#chat/1")
+    request = page.locator("#chat-items .change-request")
+    expect(request.locator(".state")).to_have_text("approved")
+    page.wait_for_timeout(1500)
+    expect(request.locator(".request-outcome")).to_have_count(0)
+    # If the agent does say something about it, that is shown.
+    ui.backend.coding_events.append(_coding_event(5, "done", "Done at last."))
+    expect(request.locator(".request-outcome .coding-text")).to_have_text("Done at last.")
+    ui.assert_clean()
+
+
+def test_a_rejected_request_in_the_chat_says_that_nothing_was_sent(ui: Session) -> None:
+    page = ui.open("#chat/1")
+    request = page.locator("#chat-items .change-request")
+    expect(request.locator(".state")).to_have_text("waiting for approval")
+    ui.backend.change_requests[1]["state"] = "rejected"
+    expect(request.locator(".state")).to_have_text("rejected")
+    expect(request).to_contain_text("It was not sent anywhere.")
+    expect(request.locator(".request-outcome")).to_have_count(0)
+    ui.assert_clean()
+
+
+def test_a_decision_is_shown_soon_although_the_agent_says_nothing(ui: Session) -> None:
+    # The interface asks for the agent's output with a request that waits for some, for up to
+    # 25 seconds. A decision is not output, and a rejected request never leads to any: the
+    # status, which is asked for every few seconds, is what tells.
+    ui.backend.coding_waits = True
+    page = ui.open("#chat/1")
+    request = page.locator("#chat-items .change-request")
+    expect(request.locator(".state")).to_have_text("waiting for approval")
+    page.wait_for_timeout(1500)  # the request that waits is under way
+    ui.backend.change_requests[1]["state"] = "rejected"
+    expect(request.locator(".state")).to_have_text("rejected", timeout=12_000)
+    ui.assert_clean()
+
+
 def test_a_new_request_to_the_coding_agent_is_a_feature_request(ui: Session) -> None:
     ui.backend.coding_events.clear()
     ui.backend.coding_events.append(

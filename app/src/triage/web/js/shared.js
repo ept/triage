@@ -97,11 +97,56 @@ const KIND_LABELS = {
   reply: "Reply to the coding agent",
 };
 
+// What is shown of the last thing the agent said while it works; its whole output is in the
+// "App changes" view.
+const LATEST_SHOWN = 300;
+
+/**
+ * What the coding agent has made of an approved request (see `outcomeOf` in coding.js), or
+ * that it has said nothing yet (`null`). Plain text throughout: the agent's output is not
+ * trusted.
+ */
+function outcomeView(outcome) {
+  const view = el("div", { class: "request-outcome" });
+  const said = (text) => el("pre", { class: "coding-text", text });
+  if (!outcome) {
+    view.append(el("p", { class: "hint", text: "Nothing from the coding agent yet." }));
+  } else if (outcome.finished) {
+    view.append(el("div", { class: "coding-label", text: "The coding agent's answer" }));
+    view.append(outcome.answer
+      ? said(outcome.answer)
+      : el("p", { class: "hint", text: "It finished without saying anything." }));
+    if (outcome.result) view.append(el("p", { class: "request-result", text: outcome.result }));
+  } else if (outcome.question !== null) {
+    view.append(el("div", { class: "coding-label", text: "The coding agent asks:" }));
+    view.append(said(outcome.question));
+  } else {
+    view.append(el("div", { class: "coding-label", text: "The coding agent is working …" }));
+    const latest = outcome.latest.length > LATEST_SHOWN
+      ? `${outcome.latest.slice(0, LATEST_SHOWN)}…`
+      : outcome.latest;
+    if (latest) view.append(said(latest));
+  }
+  view.append(el("button", {
+    type: "button",
+    class: "link-button request-more",
+    text: outcome && outcome.question !== null && !outcome.finished
+      ? "Reply under App changes"
+      : "Everything it said is under App changes",
+    on: { click: () => { location.hash = "#coding"; } },
+  }));
+  return view;
+}
+
 /**
  * A message that the app wants to send to the coding agent. It is shown in full, because the
  * user is asked to approve exactly this text, in the trusted window outside this page.
+ *
+ * With `outcome` (what the agent has made of the request, or `null` for nothing yet), an
+ * approved request is followed by that; without, it is not, as in the view that shows the
+ * agent's output anyway.
  */
-export function changeRequestView(request) {
+export function changeRequestView(request, outcome) {
   const explanation = {
     pending:
       "Waiting for your approval in the Email Triage window outside this page. " +
@@ -119,5 +164,6 @@ export function changeRequestView(request) {
       request.time ? el("span", { class: "hint", text: ` · ${formatTime(request.time)}` }) : null),
     el("pre", { class: "request-text", text: request.text }),
     explanation ? el("p", { class: "hint", text: explanation }) : null,
+    outcome !== undefined && request.state === "approved" ? outcomeView(outcome) : null,
   );
 }

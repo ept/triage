@@ -150,6 +150,34 @@ def test_the_interface_works_through_the_gateway(relay_url: str) -> None:
         page.goto(f"{relay_url}/#coding")
         expect(page.locator("#view-coding")).to_be_visible()
 
+        # Ask for a change to the app. The demonstration plays the user approving it in the
+        # wrapper's window, and the coding agent; the chat follows both, through the relay
+        # (whose request for the agent's output waits for news for many seconds).
+        page.goto(f"{relay_url}/#chat")
+        page.locator("#new-conversation").click()
+        page.locator("#composer-text").fill("Please give the app a dark mode")
+        page.locator("#composer-send").click()
+        request = page.locator("#chat-items .change-request")
+        expect(request.locator(".request-text")).to_have_text("Please give the app a dark mode")
+        expect(request.locator(".state")).to_have_text("waiting for approval")
+        expect(request.locator(".state")).to_have_text("approved", timeout=20_000)
+        expect(request.locator(".request-outcome")).to_contain_text(
+            "The coding agent is working", timeout=20_000
+        )
+        expect(request.locator(".request-outcome .coding-text")).to_have_text(
+            "Nothing was changed: the demonstration has no coding agent.", timeout=20_000
+        )
+        expect(request.locator(".request-result")).to_have_text(
+            "The app is up to date.", timeout=20_000
+        )
+        # One that is refused: said soon, though the agent never says anything about it.
+        page.locator("#composer-text").fill("Please refuse this change to the app")
+        page.locator("#composer-send").click()
+        refused = page.locator("#chat-items .change-request").last
+        expect(refused.locator(".state")).to_have_text("waiting for approval")
+        expect(refused.locator(".state")).to_have_text("rejected", timeout=15_000)
+        expect(refused).to_contain_text("It was not sent anywhere.")
+
         assert problems == [], problems
         foreign = [url for url in requests if not url.startswith(relay_url)]
         assert foreign == [], "the page asked for something outside the app"

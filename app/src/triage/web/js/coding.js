@@ -1,7 +1,12 @@
-// The "App changes" view: requests to the coding agent and what the agent says.
+// The coding agent: the "App changes" view (requests to the agent and what the agent says),
+// and what became of each request, for the chat, where most requests are made.
 //
 // The agent's output comes from a sandbox with internet access. It is shown as plain text only:
 // no Markdown, no links, nothing interpreted.
+//
+// The agent is followed all the time, not only while its view is shown: a request is approved
+// in a window outside this page, and whoever made it in the chat is looking at the chat when
+// the answer comes.
 
 import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
@@ -12,7 +17,53 @@ const LONG_POLL_SECONDS = 25;
 
 let lastSeq = 0;
 let lastKind = null;
-let polling = null; // AbortController of the running long poll, if the view is shown
+let polling = null; // AbortController of the running long poll
+// Request id -> its state ("pending", "approved", ...), as far as the backend has said.
+const states = new Map();
+// Request id -> what the agent has made of it so far (see `outcomeOf`).
+const outcomes = new Map();
+const listeners = new Set();
+
+/** Has `listener` called whenever something about a request or from the agent is new. */
+export function onCodingNews(listener) {
+  listeners.add(listener);
+}
+
+/** The state of a request, or undefined if the backend has not mentioned it (yet). */
+export function stateOf(id) {
+  return states.get(id);
+}
+
+/**
+ * What the coding agent has made of a request: `{ finished, latest, question, answer, result }`,
+ * or null if it has said nothing about it. `latest` is the last thing it said or did while
+ * working, `question` what it asks, `answer` what it said at the end, and `result` what became
+ * of the app afterwards (updated, or not). All of it is untrusted text.
+ */
+export function outcomeOf(id) {
+  return outcomes.get(id) || null;
+}
+
+function note(event) {
+  if (typeof event.request_id !== "string") return;
+  const text = typeof event.text === "string" ? event.text : "";
+  const outcome = outcomes.get(event.request_id)
+    || { finished: false, latest: "", question: null, answer: null, result: null };
+  if (event.kind === "done") {
+    outcome.finished = true;
+    outcome.answer = text;
+    outcome.question = null;
+  } else if (outcome.finished) {
+    // After the end comes what happened to the app.
+    if (event.kind === "status") outcome.result = text;
+  } else if (event.kind === "question") {
+    outcome.question = text;
+  } else {
+    outcome.latest = text;
+    outcome.question = null;
+  }
+  outcomes.set(event.request_id, outcome);
+}
 
 function renderRequests(requests) {
   const list = clear(byId("coding-requests"));
@@ -54,12 +105,15 @@ function apply(result) {
   for (const event of result.events || []) {
     if (typeof event.seq === "number" && event.seq <= lastSeq) continue;
     appendEvent(event);
+    note(event);
     lastKind = event.kind;
     if (typeof event.seq === "number") lastSeq = event.seq;
   }
   if (typeof result.last_seq === "number" && result.last_seq > lastSeq) lastSeq = result.last_seq;
+  for (const request of result.requests || []) states.set(request.id, request.state);
   renderRequests(result.requests);
   updateForm();
+  for (const listener of listeners) listener();
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -80,17 +134,27 @@ async function pollLoop(controller) {
   }
 }
 
-/** Starts following the coding agent; called when the view is shown. */
-export function startCoding() {
-  if (polling) return;
+/** Asks for the news now instead of at the end of the request that is waiting for some. */
+function refreshCoding() {
+  polling?.abort();
   polling = new AbortController();
   pollLoop(polling);
 }
 
-/** Stops following; called when the view is left. */
-export function stopCoding() {
-  polling?.abort();
-  polling = null;
+/**
+ * Takes note of the states of requests (`[{ id, state }]`) that the status reports. The
+ * request for the agent's output waits until the agent says something, which it never does
+ * about a request that was rejected, and not at once about one that was approved.
+ */
+export function noteRequestStates(requests) {
+  let news = false;
+  for (const request of requests || []) {
+    if (states.get(request.id) !== request.state) news = true;
+    states.set(request.id, request.state);
+  }
+  // The list of requests in the view comes with the agent's output.
+  if (news) refreshCoding();
+  for (const listener of news ? listeners : []) listener();
 }
 
 export function initCoding() {
@@ -112,4 +176,5 @@ export function initCoding() {
     }
   });
   updateForm();
+  refreshCoding();
 }

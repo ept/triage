@@ -3,17 +3,22 @@
     uv run python -m triage.testing.demo --port 8765
 
 Nothing here touches a mail server or a real model: the gateway is the in-memory fake with a
-few synthetic messages, and the "model" follows a handful of fixed rules.
+few synthetic messages, and the "model" follows a handful of fixed rules. There is no wrapper
+app and no coding agent either: a request for a change to the app is approved by itself after
+a few seconds (or refused, if it contains the word "refuse"), and answered by a few fixed
+lines.
 """
 
 from __future__ import annotations
 
 import argparse
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from triage.server import App
+from triage.server import SHUTDOWN_SECONDS, App
+from triage.testing.fake_gateway import FakeGateway
 from triage.testing.fake_llm import Call, Reply, ScriptedLlm
 from triage.testing.samples import demo_gateway
 
@@ -64,6 +69,40 @@ def pretend_model(request: Mapping[str, Any]) -> Reply:
     return Call("search_mail", {"query": " ".join(words), "limit": 5})
 
 
+#: What the pretend coding agent says and does, as (kind, text), one step at a time.
+_CODING_AGENT = (
+    ("status", "Read: /workspace/SPEC.md"),
+    ("text", "This is the demonstration, so there is nothing that I could change."),
+    ("done", "Nothing was changed: the demonstration has no coding agent."),
+    ("status", "The app is up to date."),
+)
+
+
+def pretend_wrapper(fake: FakeGateway, stop: threading.Event, pace: float = 1.5) -> None:
+    """Play the user at the wrapper's window, and the coding agent, until ``stop`` is set.
+
+    Each request to the coding agent is decided after two steps of ``pace`` seconds, and an
+    approved one is then answered a step at a time.
+    """
+    decided: set[str] = set()
+    while not stop.wait(0.2):
+        waiting = [
+            request
+            for request in list(fake.change_requests.values())
+            if request.state == "pending" and request.id not in decided
+        ]
+        for request in waiting:
+            decided.add(request.id)
+            if stop.wait(2 * pace):
+                return
+            approve = "refuse" not in request.text.lower()
+            fake.decide_change_request(request.id, approve=approve)
+            for kind, text in _CODING_AGENT if approve else ():
+                if stop.wait(pace):
+                    return
+                fake.push_coding_event(kind, text, request.id)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8765)
@@ -81,10 +120,19 @@ def main() -> None:
             transport=fake.transport(),
         )
         app.start()
+        stop = threading.Event()
+        threading.Thread(target=pretend_wrapper, args=(fake, stop), daemon=True).start()
         print(f"Email Triage demo on http://127.0.0.1:{arguments.port}/ (synthetic data)")
         try:
-            uvicorn.run(app.asgi, host="127.0.0.1", port=arguments.port, log_level="warning")
+            uvicorn.run(
+                app.asgi,
+                host="127.0.0.1",
+                port=arguments.port,
+                log_level="warning",
+                timeout_graceful_shutdown=SHUTDOWN_SECONDS,
+            )
         finally:
+            stop.set()
             app.close()
 
 

@@ -247,6 +247,11 @@ textarea {
   background: var(--surface-2); padding: 0.5rem 0.6rem; border-radius: 6px; margin: 0 0 0.4rem;
 }
 
+/* What the coding agent made of a request, under the request in the chat. */
+.request-outcome { border-top: 1px solid var(--border); margin-top: 0.5rem; padding-top: 0.45rem; }
+.request-outcome .coding-text { max-height: 16rem; overflow-y: auto; margin: 0.2rem 0 0.4rem; }
+.request-result { margin: 0 0 0.3rem; }
+
 .diff { font-family: var(--mono); font-size: 0.85rem; border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
 .diff-line { white-space: pre-wrap; overflow-wrap: anywhere; padding: 0 0.5rem; }
 .diff-add { background: var(--add-bg); }

@@ -46,6 +46,19 @@ def test_hostile_text_is_shown_as_text_everywhere(hostile_ui: Session) -> None:
     expect(reply).to_contain_text("https://evil.example/bare-url")
     expect(items.locator(".tool-line").first).to_contain_text("<iframe")
     expect(items.locator(".change-request .request-text")).to_contain_text("<script>")
+    # What the coding agent says about a request, under the request.
+    ui.backend.change_requests[1]["state"] = "approved"
+    ui.backend.coding_events.append(
+        {"seq": 5, "time": "2026-11-25T10:00:00+00:00", "request_id": "cr-2", "kind": "done",
+         "text": "Done. " + HOSTILE}
+    )  # fmt: skip
+    ui.backend.coding_events.append(
+        {"seq": 6, "time": "2026-11-25T10:00:00+00:00", "request_id": "cr-2", "kind": "status",
+         "text": "The app was updated. " + HOSTILE}
+    )  # fmt: skip
+    outcome = items.locator(".change-request .request-outcome")
+    expect(outcome.locator(".coding-text")).to_contain_text("<script>")
+    expect(outcome.locator(".request-result")).to_contain_text("<script>")
     expect(items.locator(".proposal .diff")).to_contain_text("<svg onload=")
     expect(items.locator(".notice-line").last).to_contain_text("<img src=x")
     expect(page.locator("#chat-heading")).to_contain_text("<script>")

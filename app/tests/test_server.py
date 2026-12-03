@@ -453,7 +453,9 @@ def test_change_requests_and_the_coding_agent(setup: Setup) -> None:
     request = events[1][1]["change_request"]
     assert request["state"] == "pending"
     assert request["text"] == "Please add a dark mode"
-    assert setup.http.get("/api/status").json()["pending_change_requests"] == 1
+    status = setup.http.get("/api/status").json()
+    assert status["pending_change_requests"] == 1
+    assert status["change_requests"] == [{"id": request["id"], "state": "pending"}]
 
     # A message typed for the coding agent directly goes the same way.
     direct = setup.http.post("/api/coding/requests", json={"kind": "reply", "text": "Yes, blue."})
@@ -488,6 +490,11 @@ def test_change_requests_and_the_coding_agent(setup: Setup) -> None:
     assert setup.http.get("/api/coding", params={"after": "2"}).json()["events"] == []
     items = setup.http.get(f"/api/conversations/{conversation}").json()["items"]
     assert items[1]["change_request"]["state"] == "approved"
+    # The status says what was decided, for the views that show a request.
+    status = setup.http.get("/api/status").json()
+    assert status["pending_change_requests"] == 1
+    assert [r["state"] for r in status["change_requests"]] == ["approved", "pending"]
+    assert status["change_requests"][0]["id"] == request["id"]
     assert setup.http.get("/api/coding", params={"after": "x"}).status_code == 400
 
 

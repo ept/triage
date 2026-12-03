@@ -83,6 +83,9 @@ class StubBackend:
     #: Seconds between the events of a streamed chat reply.
     stream_delay: float = 0.12
     stop_requested: bool = False
+    #: Whether a request for the coding agent's output that may wait for news does wait, as
+    #: the real backend does. Most tests are quicker without.
+    coding_waits: bool = False
     requests: list[tuple[str, str, Any]] = field(default_factory=list)
     failures: dict[tuple[str, str], Failure] = field(default_factory=dict)
 
@@ -371,6 +374,9 @@ class StubBackend:
                  "text": self.t("23 messages were moved to the trash within an hour.")}
             ],
             "pending_change_requests": sum(r["state"] == "pending" for r in self.change_requests),
+            "change_requests": [
+                {"id": r["id"], "state": r["state"]} for r in self.change_requests
+            ],
             "pending_policy_proposals": int(self.proposal["state"] == "pending"),
         }  # fmt: skip
 
@@ -622,11 +628,17 @@ class _Handler(BaseHTTPRequestHandler):
             case ("GET", ["api", "coding"]):
                 after = int(query.get("after", 0))
                 events = [e for e in b.coding_events if e["seq"] > after]
-                if not events and float(query.get("wait", 0)) > 0:
+                wait = float(query.get("wait", 0))
+                if not events and wait > 0 and b.coding_waits:
+                    patience = time.monotonic() + wait
+                    while not events and time.monotonic() < patience:
+                        time.sleep(0.05)
+                        events = [e for e in b.coding_events if e["seq"] > after]
+                elif not events and wait > 0:
                     time.sleep(0.2)  # a real backend would wait for news; tests should not
                 self._json({
                     "events": events,
-                    "last_seq": b.coding_events[-1]["seq"],
+                    "last_seq": b.coding_events[-1]["seq"] if b.coding_events else 0,
                     "requests": b.change_requests,
                 })  # fmt: skip
             case ("POST", ["api", "coding", "requests"]):

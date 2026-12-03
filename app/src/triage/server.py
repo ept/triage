@@ -458,6 +458,8 @@ class App:
                 ],
                 "notices": list(self._notices),
                 "pending_change_requests": sum(r["state"] == "pending" for r in requests),
+                # So that a request shown in the chat can say what was decided about it.
+                "change_requests": [{"id": r["id"], "state": r["state"]} for r in requests],
                 "pending_policy_proposals": sum(
                     p.state == "pending" for p in self.policy.proposals()
                 ),
@@ -849,6 +851,14 @@ the status every 5 seconds.
 """
 
 
+SHUTDOWN_SECONDS = 2
+"""How long the server waits, when it is told to stop, for requests that are under way.
+
+An open page always has one request under way that waits for news of the coding agent, for
+up to 25 seconds; without a limit the server would wait as long before it stops.
+"""
+
+
 def main() -> None:
     """Run the app as it runs inside the email sandbox."""
     import uvicorn
@@ -867,6 +877,7 @@ def main() -> None:
             access_log=False,
             log_level="warning",
             timeout_keep_alive=KEEP_ALIVE_SECONDS,
+            timeout_graceful_shutdown=SHUTDOWN_SECONDS,
         )
     app.close()
 
