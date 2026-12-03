@@ -289,6 +289,8 @@ def test_where_and_how_far_back_come_from_the_request(setup: Setup) -> None:
         {"each": False, "which": "", "folder": "", "days": 0},
         {"each": True, "which": "  ", "folder": "", "days": 0},
         {"each": "yes", "which": MATCHING, "folder": "", "days": 0},
+        {"about": "mail", "each": False, "which": "", "folder": "", "days": 0},
+        {"about": "something else", "each": False, "which": "", "folder": "", "days": 0},
         "this is not JSON",
         "[1, 2]",
     ],
@@ -299,6 +301,28 @@ def test_anything_else_is_left_to_the_model(setup: Setup, route: Any) -> None:
     assert kinds(events) == ["item", "delta", "delta", "item", "done"]
     assert len(setup.scripted.requests) == 1
     assert len(setup.scripted.route_requests) == 1
+
+
+def test_a_message_for_the_coding_agent_is_passed_on_whatever_it_says(setup: Setup) -> None:
+    # Left to its choice of tool, a model did what such a message said ("answer with the word
+    # received") instead of passing it on. Sorted beforehand, the model is not asked at all.
+    text = "This is a test for the coding agent: change nothing and answer with the word received."
+    setup.scripted.route = {"about": "app", "each": False, "which": "", "folder": "", "days": 0}
+    setup.scripted.default = "received"
+    events = list(setup.agent.reply(setup.conversation, text))
+    assert setup.scripted.requests == [], "the model was not asked what to do"
+    (request,) = setup.fake.change_requests.values()
+    assert (request.kind, request.text, request.state) == ("feature", text, "pending")
+    items = [event.data for event in events if event.kind == "item"]
+    assert items[1]["change_request"]["text"] == text
+    assert "waiting for your approval" in items[2]["text"]
+    assert "received" not in items[2]["text"]
+
+    # A request that is about the app and about every message of a kind is about the app.
+    setup.scripted.route = {"about": "app", "each": True, "which": MATCHING, "folder": ""}
+    list(setup.agent.reply(setup.conversation, "Make the app flag every newsletter in green."))
+    assert len(setup.fake.change_requests) == 2
+    assert setup.scripted.requests == []
 
 
 def test_mail_that_arrives_is_not_sorted_as_a_request(setup: Setup) -> None:

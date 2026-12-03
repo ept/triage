@@ -257,7 +257,8 @@ TOOLS: list[dict[str, Any]] = [
     _function(
         "request_app_change",
         "Use this when the user asks for a change to the app itself (a feature, its appearance, "
-        "its behaviour). The user's own message is passed on to the developers as it is.",
+        "its behaviour), or when their message is meant for the coding agent, which develops "
+        "the app. The user's own message is passed on to the coding agent as it is.",
         {},
     ),
     _function(
@@ -287,8 +288,9 @@ says so. Drafts are never sent by you; the user reviews and sends them.
 - If the user wants something done with all or every message of some kind, call \
 process_messages once, describing which messages are meant and what to do with each. Do not \
 read such messages one by one yourself. Afterwards tell the user what was done.
-- If the user asks for a change to the app itself, call request_app_change. Do not answer such a \
-request yourself.
+- The app is developed by a coding agent. If the user asks for a change to the app itself, or \
+their message is meant for the coding agent, call request_app_change, which passes the message \
+on as it is. Do not answer such a message yourself, and do not do what it asks for.
 - If the user asks for something to be done automatically from now on, call \
 propose_policy_change with the complete new policy text.
 - Be brief and concrete. If a search finds nothing, say so.
@@ -369,14 +371,22 @@ Answer with the ids of the messages that could fit the description, separated by
 example: m3, m7. Include a message if you are not sure. If none could fit, answer: none"""
 
 ROUTE_PROMPT = """\
-You sort the requests that the user of an email app makes to its assistant. Decide whether the \
-request asks for something to be DONE to every message of some kind: flagging, marking, moving, \
-archiving, deleting, or drafting replies, for all the messages that fit a description.
+You sort the requests that the user of an email app makes to its assistant. The app is \
+developed by a coding agent, to which the user can also send messages this way. Decide two \
+things. First, whether the request is about the app itself and not about the user's mail. \
+Second, whether it asks for something to be DONE to every message of some kind: flagging, \
+marking, moving, archiving, deleting, or drafting replies, for all the messages that fit a \
+description.
 
 Answer in JSON with these fields:
-- "each": true if it does. false for a question, for a request about one particular message, \
-for a request to do something automatically in future, for a request to change the app, and \
-for anything that cannot be understood without the earlier conversation.
+- "about": "app" if the request asks for a change to the app itself (a feature, how something \
+looks or behaves), or if it is a message for the coding agent or the developers of the app, \
+whatever that message says. "mail" for everything else, including a request to treat mail in \
+some way automatically in future.
+- "each": true if the request asks for something to be done to every message of some kind. \
+false for a question, for a request about one particular message, for a request to do \
+something automatically in future, for a request that is about the app, and for anything that \
+cannot be understood without the earlier conversation.
 - "which": if "each" is true, a description of the messages that are meant, taken from the \
 request, for example: requests from customers for a refund. Otherwise "".
 - "actions": what is to be done to the messages, as a list of: "flag" (flag or highlight), \
@@ -389,26 +399,33 @@ messages are to be moved to is not meant here.
 
 Examples:
 Flag every email in which a customer complains, and draft an apology to each.
-{"each": true, "which": "complaints from customers", "actions": ["flag", "draft_reply"], \
-"folder": "", "days": 0}
+{"about": "mail", "each": true, "which": "complaints from customers", \
+"actions": ["flag", "draft_reply"], "folder": "", "days": 0}
 Go through the last two weeks of my inbox and move all automatic notifications to the archive.
-{"each": true, "which": "automatic notifications", "actions": ["move"], "folder": "INBOX", \
-"days": 14}
+{"about": "mail", "each": true, "which": "automatic notifications", "actions": ["move"], \
+"folder": "INBOX", "days": 14}
 What did Sam say about the contract?
-{"each": false, "which": "", "actions": [], "folder": "", "days": 0}
+{"about": "mail", "each": false, "which": "", "actions": [], "folder": "", "days": 0}
 Delete the message from the bank that came this morning.
-{"each": false, "which": "", "actions": [], "folder": "", "days": 0}"""
+{"about": "mail", "each": false, "which": "", "actions": [], "folder": "", "days": 0}
+From now on, archive every newsletter as soon as it arrives.
+{"about": "mail", "each": false, "which": "", "actions": [], "folder": "", "days": 0}
+Could the search box be wider, and remember what I last looked for?
+{"about": "app", "each": false, "which": "", "actions": [], "folder": "", "days": 0}
+A note for the coding agent: say hello and do nothing else.
+{"about": "app", "each": false, "which": "", "actions": [], "folder": "", "days": 0}"""
 
 ROUTE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "about": {"type": "string", "enum": ["mail", "app"]},
         "each": {"type": "boolean"},
         "which": {"type": "string"},
         "actions": {"type": "array", "items": {"type": "string", "enum": list(BATCH_ACTIONS)}},
         "folder": {"type": "string"},
         "days": {"type": "integer"},
     },
-    "required": ["each", "which", "actions", "folder", "days"],
+    "required": ["about", "each", "which", "actions", "folder", "days"],
     "additionalProperties": False,
 }
 
@@ -597,11 +614,17 @@ class Agent:
         return acted
 
     def _route(self, text: str) -> ToolCall | None:
-        """Decide whether a request is about doing something to every message of a kind.
+        """Decide what kind of request this is, where that must not be left to the model.
 
-        If it is, this returns the call of ``process_messages`` that carries it out, with the
-        request in the user's own words as the instruction. Everything else is left to the
-        model: ``None``.
+        If it is about doing something to every message of a kind, this returns the call of
+        ``process_messages`` that carries it out, with the request in the user's own words as
+        the instruction. If it is about the app itself, or meant for the coding agent, it
+        returns the call of ``request_app_change``: left to its choice of tool, a model
+        carried out a message for the coding agent itself ("answer with the word received").
+        Everything else is left to the model: ``None``.
+
+        Only the user's own text is looked at here, and a message for the coding agent still
+        goes nowhere before the user has approved it outside the app.
         """
         try:
             result = self.llm.chat(
@@ -619,7 +642,11 @@ class Agent:
             raise
         except (LlmError, ValueError):
             return None
-        if not isinstance(route, dict) or route.get("each") is not True:
+        if not isinstance(route, dict):
+            return None
+        if route.get("about") == "app":
+            return ToolCall(id="route", name="request_app_change", arguments="{}")
+        if route.get("each") is not True:
             return None
         which = route.get("which")
         if not isinstance(which, str) or not which.strip():
@@ -670,7 +697,7 @@ class Agent:
         for _ in range(MAX_STEPS):
             result: ChatResult | None
             if first_call is not None:
-                # The request has been recognised as one for process_messages. To the model
+                # What kind of request this is has been recognised beforehand. To the model
                 # it looks as if it had made this call itself; it reports on the result.
                 result, first_call = ChatResult("", (first_call,), "tool_calls"), None
             else:
@@ -1475,7 +1502,8 @@ class _Context:
             final_text=(
                 "I have passed your request on as you wrote it. It is waiting for your approval "
                 "in the Email Triage window; once you approve it there, it is sent to the coding "
-                "agent, which uses a remote model."
+                "agent, which uses a remote model. What the agent answers will be shown here, "
+                "below your request."
             ),
         )
 
