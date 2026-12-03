@@ -12,10 +12,11 @@
 # ones below, so change both together). This script is for `triage up`, and for trying a model.
 #
 # Part of the trusted base. Tried on macOS 27.2 with llama.cpp build 12774 (December 2026): the
-# server starts, answers, and runs at the speed it has without a sandbox. That was before the
-# profile refused Launch Services and Apple events; see the profile for what else is known.
-# What the sandbox has refused a server is in the system's log:
-#   /usr/bin/log show --last 15m --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "llama-server"'
+# server starts, answers, and runs at the speed it has without a sandbox. See the profile for
+# what is known about it. Some of what the sandbox has refused a server is in the system's log:
+#   /usr/bin/log show --last 15m --predicate 'subsystem == "com.apple.sandbox.reporting" AND eventMessage CONTAINS "llama-server"'
+# The log is not a complete record (refusals that certainly happened were missing from it), so
+# when a server does not run, read its own output as well.
 set -eu
 
 model=${1:?usage: run-llm.sh <model.gguf> [port]}

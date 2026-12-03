@@ -2,27 +2,32 @@
 ;;
 ;; The local LLM sees email content, so it must not be able to send anything anywhere, write
 ;; anywhere, or read the user's files. This profile starts from "everything allowed", because
-;; GPU inference through Metal needs a long and version-dependent list of system services, and
-;; then takes away what matters:
+;; GPU inference through Metal needs more of the system than is worth listing, and then takes
+;; away what matters:
 ;;
 ;;   * no outgoing network connections (it may only accept connections on its own port), and
 ;;     no looking up of host names, which would be a way of sending something;
+;;   * no talking to the system's services, apart from the one that compiles programs for
+;;     the GPU: other services do things for whoever asks (one of them opened an address in
+;;     the browser for a program in this sandbox, before it was refused);
 ;;   * no asking the system to open an address or a file in another program, and no sending
-;;     of events to other programs;
+;;     of events, notifications or signals to other programs;
 ;;   * no writing to the file system, apart from temporary directories;
-;;   * no reading of anything under /Users apart from the model directory;
+;;   * no reading of anything under /Users or on other volumes, apart from the model
+;;     directory;
 ;;   * no starting of other programs.
 ;;
 ;; What it does not achieve (tried on macOS 27.2 in December 2026):
 ;;
 ;;   * It does not keep the server to the loopback interface. `localhost:<port>` in the rules
 ;;     for listening limits the port, not the address: a program in this sandbox can listen
-;;     on that port on all interfaces. That the server listens on 127.0.0.1 only is the doing
-;;     of its `--host` option.
-;;   * Because it starts from "everything allowed", system services other than the ones
-;;     named below can still be asked to do things. The remedy is a list of the services
-;;     that the server needs, with everything else refused; that list has to be found by
-;;     trying on a Mac, which has not been done.
+;;     on that port on all interfaces, and accepts connections from other machines there.
+;;     That the server listens on 127.0.0.1 only is the doing of its `--host` option. Adding
+;;     `(remote ip "localhost:*")` to the rule is no remedy: with it, nothing can listen at
+;;     all. What works is no network whatever and a Unix socket to listen on (the server can
+;;     do that), but then something outside the sandbox has to pass connections on to it.
+;;   * It still starts from "everything allowed" for the kinds of operation that are not
+;;     named below (devices through IOKit, shared memory, system settings and the like).
 ;;
 ;; Use it through `run-llm.sh`, which fills in the parameters. The wrapper app has this file
 ;; built in, and fills in the parameters itself (wrapper/src/model.rs).
@@ -40,18 +45,51 @@
 (deny network-inbound)
 (allow network-inbound (local ip (param "LISTEN")))
 
+;; --- System services: none but the compiler for the GPU, without which the server does not
+;; start ("Unable to reach MTLCompilerService"). With that one allowed and every other lookup
+;; refused, the server started, answered, and was as fast as with everything allowed (macOS
+;; 27.2, llama.cpp build 12774; a few minutes, not days). It asks for these as well, and is
+;; refused them without any visible effect:
+;;
+;;   com.apple.system.notification_center      com.apple.system.opendirectoryd.libinfo
+;;   com.apple.logd                            com.apple.system.opendirectoryd.membership
+;;   com.apple.CoreServices.coreservicesd      com.apple.DiskArbitration.diskarbitrationd
+;;   com.apple.tccd.system                     com.apple.diagnosticd
+;;   com.apple.windowserver.active             com.apple.analyticsd
+;;   com.apple.bsd.dirhelper
+;;
+;; None of them is allowed, because none was shown to be needed, and several act for their
+;; caller outside the sandbox: `analyticsd` collects reports that are sent to Apple,
+;; `diskarbitrationd` unmounts disks, `notification_center` passes values to any program that
+;; listens, the directory services may ask a server in the network about a name. If a later
+;; version of the server or of macOS does not run in this sandbox, look here first, and at
+;; each name before allowing it.
+;;
+;; A later rule wins over an earlier one, so the order matters.
+(deny mach-lookup)
+(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
+(deny mach-register)
+
 ;; --- Other programs: nothing may be opened in them, and nothing sent to them. Launch
 ;; Services opens an address in the browser for whoever asks (tried: from inside this sandbox,
-;; without the lines below, the browser opened), and the address can carry data. The services
-;; are refused by name as well, in case the first rule is not what stops a request.
+;; before these rules, the browser opened), and the address can carry data. Its services are
+;; out of reach through the rules above; these refuse the operations themselves as well.
 (deny lsopen)
 (deny appleevent-send)
-(deny mach-lookup
-    (global-name "com.apple.coreservices.launchservicesd")
-    (global-name "com.apple.coreservices.quarantine-resolver")
-    (global-name "com.apple.lsd.open"))
+(deny distributed-notification-post)
+(deny signal (target others))
+(deny job-creation)
+(deny user-preference-write)
 
-;; --- File system: read-only, and nothing of the user's except the models.
+;; --- Things the server has no use for.
+(deny system-socket)
+(deny device-camera)
+(deny device-microphone)
+
+;; --- File system: read-only, and nothing of the user's except the models. Other volumes
+;; are refused like /Users, because that is where copies of the user's files are kept. The
+;; model directory may be in either place; its rule comes last, so it wins. (The server
+;; itself cannot be installed on another volume: it would not be able to read its libraries.)
 (deny file-write*)
 (allow file-write*
     (subpath "/private/tmp")
@@ -59,8 +97,10 @@
     (literal "/dev/null")
     (literal "/dev/dtracehelper"))
 (deny file-read* (subpath "/Users"))
-(allow file-read* (subpath (param "MODEL_DIR")))
+(deny file-read* (subpath "/Volumes"))
 (allow file-read-metadata (subpath "/Users"))
+(allow file-read-metadata (subpath "/Volumes"))
+(allow file-read* (subpath (param "MODEL_DIR")))
 
 ;; --- No other programs.
 (deny process-fork)

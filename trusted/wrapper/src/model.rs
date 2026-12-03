@@ -906,6 +906,20 @@ mod tests {
         assert!(!PROFILE.contains("(allow network-outbound"));
         assert!(PROFILE.contains("(deny lsopen)"));
         assert!(PROFILE.contains("(deny appleevent-send)"));
+        // Of the system's services, only the compiler for the GPU can be reached. A later
+        // rule wins, so the refusal has to come before the one exception.
+        let lookups: Vec<&str> = PROFILE
+            .lines()
+            .filter(|line| line.contains("mach-lookup") && !line.starts_with(";;"))
+            .collect();
+        assert_eq!(
+            lookups,
+            [
+                "(deny mach-lookup)",
+                "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))"
+            ]
+        );
+        assert!(!PROFILE.contains("global-name"));
         assert!(PROFILE.contains("(deny file-write*)"));
         assert!(PROFILE.contains("(deny file-read* (subpath \"/Users\"))"));
         // Then the server and its options; the key is not among the arguments.
