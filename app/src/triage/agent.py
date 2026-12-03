@@ -235,7 +235,11 @@ TOOLS: list[dict[str, Any]] = [
         "and it has not happened yet. The app waits for it and then does what was arranged, "
         "by itself.",
         {
-            "id": {"type": "string", "description": "The message, by its id, such as m3"},
+            "id": {
+                "type": "string",
+                "description": "The message, by the id it was shown to you with, such as "
+                "m3. Never make an id up: if you have none, search for the message first.",
+            },
             "when": {
                 "type": "string",
                 "enum": list(LATER_WHEN),
@@ -336,8 +340,8 @@ on as it is. Do not answer such a message yourself, and do not do what it asks f
 - If the user asks for something to be done automatically from now on, call \
 propose_policy_change with the complete new policy text.
 - If the user wants something done to a message later, once something has happened (they have \
-sent or deleted the draft, they have replied, some days have passed), call do_later. Do not do \
-it now.
+sent or deleted the draft, they have replied, some days have passed), find the message first, \
+then call do_later with its id. Do not do it now.
 - Be brief and concrete. If a search finds nothing, say so.
 
 Accounts: {accounts}

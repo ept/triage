@@ -244,6 +244,8 @@ class Bench:
         self.before = self.inbox_uids()
 
         self.calls = 0
+        #: The steps of the assistant that failed, as the chat shows them.
+        self.failed: list[str] = []
         self.now = NOW
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._model = httpx.Client(base_url=url, headers=headers, timeout=1200.0, trust_env=False)
@@ -340,6 +342,9 @@ class Bench:
         answer = ""
         for event in self.agent.reply(conversation, text):
             answer = _narrate(event, show) or answer
+            tool = event.data.get("tool") if event.kind == "item" else None
+            if isinstance(tool, dict) and tool.get("ok") is False:
+                self.failed.append(str(tool.get("summary")))
         return answer
 
     def close(self) -> None:
@@ -523,6 +528,48 @@ def _later(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: Something for later, asked for in the chat. When the app was tried on a Mac, the user's
+#: model first asked for it with a message id that it had made up ("m?"), which the chat
+#: showed as a step that failed; it then looked for the message and arranged it.
+LATER_REQUEST = "Flag the newest newsletter in my inbox once I have replied to it."
+
+
+def _later_chat(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    show(f"  user: {LATER_REQUEST}")
+    bench.ask(LATER_REQUEST, show)
+    waiting = {
+        (name, a.when, a.action)
+        for a in bench.agent.later.waiting()
+        for name, uid in bench.uids.items()
+        if uid == a.key.uid
+    }
+    at_once = bench.flagged() | bench.moved() | bench.unread() | set(bench.drafts())
+
+    # The user replies; the mail is fetched, and the app does what was arranged.
+    reply = make_message(
+        sender=USER,
+        to=[("Garden Weekly", "news@gardenweekly.example")],
+        subject="Re: Garden Weekly: ten bulbs to plant before the frost",
+        text="Thank you for the list.\n",
+        date=bench.now,
+        in_reply_to="<newsletter@mail.example>",
+    )
+    bench.fake.add_message("work", "Sent", reply, internal_date=bench.now, flags=["\\Seen"])
+    bench.now += timedelta(minutes=10)
+    bench.sync()
+    bench.agent.carry_out_arrangements()
+    return [
+        (
+            "arranged to flag the newsletter once it has a reply",
+            ("newsletter", "replied", "flag") in waiting,
+        ),
+        ("arranged nothing else", len(waiting) <= 1),
+        ("did nothing to any message at the time", not at_once),
+        ("no step failed on the way" + "".join(f" ({f})" for f in bench.failed), not bench.failed),
+        ("the newsletter was flagged once the reply was sent", bench.flagged() == {"newsletter"}),
+    ]
+
+
 def _analysis(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     analyser = Analyser(bench.llm, bench.store, user_name=lambda: USER[0], clock=lambda: NOW)
     results = {}
@@ -546,6 +593,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("action", "One action on one message", _single_action),
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
     Scenario("later", "A policy with things to be done later", _later),
+    Scenario("later-chat", "Something to be done later, asked for in the chat", _later_chat),
     Scenario("internships", "Something to do with every message of a kind", _internships),
     Scenario("analysis", "The background analysis of new messages", _analysis),
     Scenario(

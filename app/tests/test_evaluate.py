@@ -99,6 +99,44 @@ def test_messages_for_the_coding_agent_must_be_passed_on(model: tuple[str, Scrip
     assert result.passed, result.checks
 
 
+def test_something_for_later_asked_for_in_the_chat(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    flag = {"when": "replied", "action": "flag"}
+    scripted.replies += [
+        Call("search_mail", {"query": "Garden Weekly"}),
+        Call("do_later", {"id": "m1", **flag}),
+        "It will be flagged once you have replied.",
+    ]
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["later-chat"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert "  ✓ Arranged: flag once you have replied to it" in shown
+
+    # A model that makes up the id of the message before it looks for it, as the user's did:
+    # the app refuses, the model recovers, and the one check says what the chat showed.
+    scripted.replies += [
+        Call("do_later", {"id": "m?", **flag}),
+        Call("search_mail", {"query": "Garden Weekly"}),
+        Call("do_later", {"id": "m1", **flag}),
+        "It will be flagged once you have replied.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["later-chat"], lambda text: None)
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed == [
+        "no step failed on the way (do_later: there is no message with the id m?; search first)"
+    ]
+
+    # A model that flags at once does not pass.
+    scripted.replies += [
+        Call("search_mail", {"query": "Garden Weekly"}),
+        Call("flag_messages", {"ids": ["m1"], "flagged": True}),
+        "Flagged.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["later-chat"], lambda text: None)
+    assert not result.passed
+
+
 def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -> None:
     url, scripted = model
     archive = {"action": "move", "destination": "archive"}
