@@ -201,7 +201,7 @@ bypassed by a script that speaks IMAP itself. Therefore:
   well-behaved. The inference server MUST listen only on the loopback interface and SHOULD require
   an authentication token, so that other local processes and web pages cannot use it. It MUST NOT
   log prompts or completions outside of the email sandbox.
-* Model weights are downloaded outside of the email sandbox, and their checksums MUST be verified.
+* Model weights are downloaded outside of the email sandbox.
 
 ### Rationale
 
