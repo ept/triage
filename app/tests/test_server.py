@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from triage import server
+from triage.gateway import Recipient
 from triage.server import KEEP_ALIVE_SECONDS, App
 from triage.testing.fake_gateway import FakeGateway
 from triage.testing.fake_llm import Call, ScriptedLlm
@@ -79,7 +81,12 @@ def test_health_status_and_static_files(setup: Setup) -> None:
     assert status["accounts"] == [
         {"id": "work", "address": "robin@example.org", "display_name": "Robin Tester"}
     ]
-    assert status["llm"] == {"available": True, "model": "scripted-test-model", "error": None}
+    assert status["llm"] == {
+        "available": True,
+        "loading": False,
+        "model": "scripted-test-model",
+        "error": None,
+    }
     assert status["sync"]["state"] == "idle"
     assert status["sync"]["messages_done"] == 2
     assert {"account": "work", "folder": "INBOX", "total": 2, "unread": 2} in status["counts"]
@@ -110,6 +117,60 @@ def test_llm_unavailable_is_reported(setup: Setup) -> None:
     status = setup.http.get("/api/status").json()
     assert status["llm"]["available"] is False
     assert status["llm"]["error"]
+
+
+def test_a_model_that_is_still_loading_is_not_a_failure(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "LLM_STATUS_AGE_WAITING", 0.0)
+    setup.scripted.loading = True
+    loading = {"available": False, "loading": True, "model": None, "error": None}
+    assert setup.http.get("/api/status").json()["llm"] == loading
+    assert setup.http.get("/api/status").json()["llm"] == loading
+
+    # A question asked meanwhile is answered with what is the matter.
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    events = setup.chat(conversation, "What is new?")
+    assert events[-2][0] == "error"
+    assert "still loading" in events[-2][1]["message"]
+
+    # Loading does not go on for ever: after the limit it is reported like any failure.
+    monkeypatch.setattr(server, "LLM_LOADING_LIMIT", 0.0)
+    stuck = setup.http.get("/api/status").json()["llm"]
+    assert stuck["available"] is False
+    assert stuck["loading"] is False
+    assert "has been loading for more than" in stuck["error"]
+
+    setup.scripted.loading = False
+    ready = setup.http.get("/api/status").json()["llm"]
+    assert ready["available"] is True
+    assert ready["loading"] is False
+    assert ready["model"] == "scripted-test-model"
+
+
+def test_a_model_that_loads_a_second_time_gets_the_whole_time_again(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "LLM_STATUS_AGE", 0.0)
+    monkeypatch.setattr(server, "LLM_STATUS_AGE_WAITING", 0.0)
+    clock = [1000.0]
+    monkeypatch.setattr(server, "_monotonic", lambda: clock[0])
+
+    def llm() -> dict[str, Any]:
+        return dict(setup.http.get("/api/status").json()["llm"])
+
+    setup.scripted.loading = True
+    assert llm()["loading"] is True
+    clock[0] += server.LLM_LOADING_LIMIT - 1
+    assert llm()["loading"] is True
+    clock[0] += 2
+    assert llm()["loading"] is False
+    # It was restarted (with another model, say), and loads again.
+    setup.scripted.loading = False
+    assert llm()["available"] is True
+    setup.scripted.loading = True
+    clock[0] += 5
+    assert llm()["loading"] is True
 
 
 def test_chat_streams_events_and_stores_the_conversation(setup: Setup) -> None:
@@ -220,6 +281,118 @@ def test_activity_and_undo(setup: Setup) -> None:
     assert setup.http.post(f"/api/activity/{entries[0]['seq']}/undo").status_code == 400
     assert setup.http.post("/api/activity/99/undo").status_code == 404
     assert setup.http.get("/api/activity", params={"after": "x"}).status_code == 400
+
+
+def _folders(found: dict[str, Any]) -> list[str]:
+    return [card["folder"] for card in found["messages"]]
+
+
+def test_the_messages_of_an_operation_are_found_where_they_are_now(setup: Setup) -> None:
+    gateway = setup.app.gateway
+    work = setup.fake.accounts["work"]
+    uids = sorted(work.folders["INBOX"].messages)
+    inbox = gateway.folder_status("work", "INBOX").uid_validity
+    gateway.set_flags("work", "INBOX", inbox, uids, add=["\\Seen"])
+    moved = gateway.move_messages("work", "INBOX", inbox, uids, "Archive")
+
+    def messages(seq: int) -> dict[str, Any]:
+        response = setup.http.get(f"/api/activity/{seq}/messages")
+        assert response.status_code == 200, response.text
+        return dict(response.json())
+
+    entries = setup.http.get("/api/activity").json()["entries"]
+    assert [entry["messages"] for entry in entries] == [2, 2]
+
+    # The mail has not been fetched again yet: the app knows the messages at their old place.
+    assert _folders(messages(2)) == ["INBOX", "INBOX"]
+    assert setup.app.sync.sync_all().errors == []
+    found = messages(2)
+    assert _folders(found) == ["Archive", "Archive"]
+    assert found["missing"] == 0
+    assert [card["subject"] for card in found["messages"]] == ["Invoice 1042", "Newsletter"]
+    assert found["messages"][0]["unread"] is False
+    # A card is what the viewer needs in order to show the message.
+    opened = setup.http.get(f"/api/messages/{found['messages'][0]['key']}").json()
+    assert opened["subject"] == "Invoice 1042"
+    # The messages that were marked as read before are followed to where they went.
+    assert _folders(messages(1)) == ["Archive", "Archive"]
+
+    # One is moved on through the app, and that move is undone: both are followed.
+    archive = moved.destination_uid_validity
+    assert archive is not None
+    first = moved.moved[0].new_uid
+    assert first is not None
+    gateway.move_messages("work", "Archive", archive, [first], "Trash")
+    assert setup.app.sync.sync_all().errors == []
+    assert _folders(messages(2)) == ["Trash", "Archive"]
+    assert _folders(messages(3)) == ["Trash"]
+    assert setup.http.post("/api/activity/3/undo").status_code == 200
+    assert setup.app.sync.sync_all().errors == []
+    assert _folders(messages(2)) == ["Archive", "Archive"]
+    assert _folders(messages(3)) == ["Archive"]
+    assert _folders(messages(1)) == ["Archive", "Archive"]
+
+    # What happens outside the app cannot be followed: the message is reported as missing.
+    gone = max(work.folders["Archive"].messages)
+    del work.folders["Archive"].messages[gone]
+    assert setup.app.sync.sync_all().errors == []
+    found = messages(2)
+    assert len(found["messages"]) == 1
+    assert found["missing"] == 1
+
+    assert setup.http.get("/api/activity/99/messages").status_code == 404
+
+
+def test_the_draft_of_an_operation_and_operations_without_messages(setup: Setup) -> None:
+    gateway = setup.app.gateway
+    gateway.create_folder("work", "Projects")
+    gateway.create_draft(
+        "work", to=[Recipient(ALEX[1], "Alex Sample")], subject="Question", body="When?\n"
+    )
+    entries = setup.http.get("/api/activity").json()["entries"]
+    assert [(entry["op"], entry["messages"]) for entry in entries] == [
+        ("create_folder", 0),
+        ("draft", 1),
+    ]
+    nothing = {"messages": [], "missing": 0}
+    assert setup.http.get("/api/activity/1/messages").json() == nothing
+    # Not fetched yet.
+    assert setup.http.get("/api/activity/2/messages").json() == {"messages": [], "missing": 1}
+    assert setup.app.sync.sync_all().errors == []
+    found = setup.http.get("/api/activity/2/messages").json()
+    assert found["missing"] == 0
+    assert [(card["folder"], card["subject"]) for card in found["messages"]] == [
+        ("Drafts", "Question")
+    ]
+
+
+def test_a_long_log_is_read_to_its_end_and_its_latest_part_is_shown(setup: Setup) -> None:
+    for number in range(1, 1206):
+        setup.fake._append_log({"account": "work", "op": "create_folder", "folder": f"F{number}"})
+    listed = setup.http.get("/api/activity").json()
+    assert listed["last_seq"] == 1205
+    assert [entry["seq"] for entry in listed["entries"]] == list(range(706, 1206))
+    assert listed["entries"][-1]["summary"] == "Created the folder F1205"
+
+    # Later entries are added to what was read (the gateway is asked for those only).
+    setup.fake._append_log({"account": "work", "op": "create_folder", "folder": "Latest"})
+    asked: list[str] = []
+    original = setup.fake._log
+
+    def log(query: dict[str, str]) -> object:
+        asked.append(query.get("after", "0"))
+        return original(query)
+
+    setup.fake._log = log  # type: ignore[method-assign]
+    listed = setup.http.get("/api/activity", params={"after": "1204"}).json()
+    assert [entry["seq"] for entry in listed["entries"]] == [1205, 1206]
+    assert asked == ["1205"]
+
+    # A log that has begun again (the gateway's data was removed) is read afresh.
+    del setup.fake.log_entries[3:]
+    listed = setup.http.get("/api/activity").json()
+    assert listed["last_seq"] == 3
+    assert [entry["seq"] for entry in listed["entries"]] == [1, 2, 3]
 
 
 def test_policy_editing_history_and_proposals(setup: Setup) -> None:

@@ -4,7 +4,14 @@ import json
 
 import pytest
 
-from triage.llm import ChatResult, LlmClient, LlmError, LlmUnavailableError, _ThinkFilter
+from triage.llm import (
+    ChatResult,
+    LlmClient,
+    LlmError,
+    LlmLoadingError,
+    LlmUnavailableError,
+    _ThinkFilter,
+)
 from triage.testing.fake_gateway import FakeGateway, FakeResponse
 from triage.testing.fake_llm import Call, ScriptedLlm
 
@@ -164,6 +171,42 @@ def test_unavailable_and_failing_servers(fake: FakeGateway) -> None:
     scripted.fail_with = (503, "loading model")
     with pytest.raises(LlmUnavailableError):
         llm.chat([{"role": "user", "content": "x"}])
+
+
+def test_a_server_that_is_still_loading_its_model_is_told_apart(fake: FakeGateway) -> None:
+    scripted = ScriptedLlm(["fine"])
+    llm = client_for(fake, scripted)
+    scripted.loading = True
+    with pytest.raises(LlmLoadingError):
+        llm.model()
+    with pytest.raises(LlmLoadingError):
+        llm.chat([{"role": "user", "content": "x"}])
+    scripted.loading = False
+    assert llm.chat([{"role": "user", "content": "x"}]).text == "fine"
+
+    # The model stops being available while the client believes it knows its name.
+    scripted.loading = True
+    with pytest.raises(LlmLoadingError):
+        llm.chat([{"role": "user", "content": "x"}])
+
+    # Other reasons for the same status are not "loading": no server, or one that fails.
+    def refusing(status: int, error: object) -> LlmClient:
+        fake.llm_handler = lambda _method, _path, _body: FakeResponse.json({"error": error}, status)
+        return LlmClient("http://gateway.test", transport=fake.transport())
+
+    for status, error in [
+        (503, {"code": "unavailable", "message": "the local model's server cannot be reached"}),
+        (503, {"code": 503, "message": "Service unavailable"}),
+        (503, "Loading model"),
+        (500, {"code": 500, "message": "Loading model", "type": "unavailable_error"}),
+    ]:
+        with pytest.raises(LlmUnavailableError) as raised:
+            refusing(status, error).model()
+        assert not isinstance(raised.value, LlmLoadingError), (status, error)
+    fake.llm_handler = None
+    with pytest.raises(LlmUnavailableError) as raised:
+        LlmClient("http://gateway.test", transport=fake.transport()).model()
+    assert not isinstance(raised.value, LlmLoadingError)
 
 
 def test_errors_inside_the_stream(fake: FakeGateway) -> None:

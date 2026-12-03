@@ -90,6 +90,11 @@ class StubBackend:
         self._lock = threading.Lock()
         t = self.t
         self.sync_running = False
+        # A check for mail that has nothing to fetch (yet), as most are.
+        self.sync_checking = False
+        self.llm: dict[str, Any] = {
+            "available": True, "loading": False, "model": t("stub-model"), "error": None,
+        }  # fmt: skip
         self.next_item = 100
         self.cards = {
             "m1": self._card("m1", "Alex Sample", "alex@example.com", "Budget figures", True, True),
@@ -140,18 +145,26 @@ class StubBackend:
         ]  # fmt: skip
         self.activity = [
             {"seq": 5, "time": TIME, "account": "work", "op": "draft",
-             "summary": t("Wrote a draft reply to Kim Placeholder"), "undoable": False,
-             "undone": False, "error": None},
+             "summary": t("Wrote a draft reply to Kim Placeholder"), "messages": 1,
+             "undoable": False, "undone": False, "error": None},
             {"seq": 6, "time": TIME, "account": "work", "op": "flags",
-             "summary": t("Marked 2 messages as read"), "undoable": True, "undone": True,
-             "error": None},
+             "summary": t("Marked 2 messages as read"), "messages": 2, "undoable": True,
+             "undone": True, "error": None},
             {"seq": 7, "time": TIME, "account": "work", "op": "move",
-             "summary": t("Moved 3 messages from INBOX to Archive"), "undoable": True,
-             "undone": False, "error": None},
+             "summary": t("Moved 3 messages from INBOX to Archive"), "messages": 3,
+             "undoable": True, "undone": False, "error": None},
             {"seq": 8, "time": TIME, "account": "work", "op": "move",
-             "summary": t("Moved 1 message from INBOX to Trash"), "undoable": False,
-             "undone": False, "error": t("the IMAP server refused the command")},
+             "summary": t("Moved 1 message from INBOX to Trash"), "messages": 1,
+             "undoable": False, "undone": False,
+             "error": t("the IMAP server refused the command")},
         ]  # fmt: skip
+        # The messages of each operation that can still be found, and how many cannot.
+        self.activity_messages: dict[int, dict[str, Any]] = {
+            5: {"messages": [self.cards["m3"]], "missing": 0},
+            6: {"messages": [self.cards["m1"], self.cards["m2"]], "missing": 0},
+            7: {"messages": [self.cards["m1"], self.cards["m3"]], "missing": 1},
+            8: {"messages": [], "missing": 1},
+        }
         self.conversations: dict[int, dict[str, Any]] = {
             1: {
                 "id": 1,
@@ -321,13 +334,19 @@ class StubBackend:
         if self.sync_running:
             sync.update(state="running", finished=None, messages_done=60, errors=[])
             sync["accounts"][0]["folders"][0].update(state="fetching", messages_done=60)
+        elif self.sync_checking:
+            sync.update(state="running", finished=None, messages_total=0, messages_done=0)
+            sync.update(errors=[])
+            sync["accounts"][0]["folders"][0].update(
+                state="listing", messages_total=0, messages_done=0
+            )
         return {
             "accounts": [
                 {"id": "work", "address": self.t("robin@example.org"),
                  "display_name": self.t("Robin Tester")}
             ],
             "sync": sync,
-            "llm": {"available": True, "model": self.t("stub-model"), "error": None},
+            "llm": dict(self.llm),
             "counts": [
                 {"account": "work", "folder": "INBOX", "total": 240, "unread": 12},
                 {"account": "work", "folder": "Archive", "total": 31, "unread": 0},
@@ -550,6 +569,8 @@ class _Handler(BaseHTTPRequestHandler):
                 after = int(query.get("after", 0))
                 entries = [e for e in b.activity if e["seq"] > after]
                 self._json({"entries": entries, "last_seq": b.activity[-1]["seq"]})
+            case ("GET", ["api", "activity", seq, "messages"]):
+                self._json(b.activity_messages[int(seq)])
             case ("POST", ["api", "activity", seq, "undo"]):
                 entry = next(e for e in b.activity if e["seq"] == int(seq))
                 if not entry["undoable"] or entry["undone"]:

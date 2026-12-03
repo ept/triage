@@ -132,8 +132,21 @@ def test_the_interface_works_through_the_gateway(relay_url: str) -> None:
         expect(page.locator("#policy-history li button").first).to_contain_text(
             "Edited by the user"
         )
+        # Have something done to a message, and look at that message from the activity view.
+        page.goto(f"{relay_url}/#chat")
+        page.locator("#composer-text").fill("Trash that invoice")
+        page.locator("#composer-send").click()
+        expect(page.locator(".item-assistant .bubble").last).to_contain_text(
+            "Done.", timeout=20_000
+        )
         page.goto(f"{relay_url}/#activity")
         expect(page.locator("#view-activity")).to_be_visible()
+        moved = page.locator("#activity-list .entry", has_text="Moved 1 message from INBOX to")
+        moved.get_by_role("button", name="Show the message").click()
+        card = moved.locator(".message-card")
+        expect(card).to_contain_text("Invoice 2026-117")
+        card.click()
+        expect(page.locator("#viewer")).to_contain_text("Invoice 2026-117")
         page.goto(f"{relay_url}/#coding")
         expect(page.locator("#view-coding")).to_be_visible()
 

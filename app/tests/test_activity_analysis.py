@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 from triage import activity
+from triage.activity import Place
 from triage.analysis import ANALYSER, Analyser, validate
-from triage.gateway import GatewayClient
+from triage.gateway import GatewayClient, LogEntry
 from triage.llm import LlmClient, LlmUnavailableError
 from triage.store import Store
 from triage.sync import SyncEngine
@@ -25,6 +26,98 @@ def deliver(fake: FakeGateway, folder: str, subject: str, text: str, age_days: i
 
 
 # ----- activity
+
+
+def entry(seq: int, op: str, account: str = "work", **data: object) -> LogEntry:
+    return LogEntry(seq, NOW, account, op, {"seq": seq, "account": account, "op": op, **data})
+
+
+def move(
+    seq: int,
+    source: tuple[str, int],
+    pairs: list[tuple[int, int | None]],
+    *,
+    to: tuple[str, int] = ("Archive", 20),
+    account: str = "work",
+) -> LogEntry:
+    return entry(
+        seq,
+        "move",
+        account,
+        folder=source[0],
+        uid_validity=source[1],
+        destination=to[0],
+        destination_uid_validity=to[1],
+        moved=[{"uid": uid, "new_uid": new_uid} for uid, new_uid in pairs],
+    )
+
+
+def test_messages_are_followed_through_later_moves() -> None:
+    first = move(1, ("INBOX", 10), [(1, 101), (2, 102), (3, 103)])
+    later = [
+        # Another account's folders have UIDs of their own.
+        move(2, ("Archive", 20), [(101, 900)], account="home", to=("Trash", 30)),
+        # Flag changes and other operations move nothing.
+        entry(3, "flags", folder="Archive", uid_validity=20, uids=[101], add=["\\Seen"]),
+        move(4, ("Archive", 20), [(102, 7)], to=("Trash", 30)),
+        # The same UID in a folder that was created anew is another message.
+        move(5, ("Archive", 21), [(103, 8)], to=("Trash", 30)),
+        move(6, ("Trash", 30), [(7, 55)], to=("INBOX", 10)),
+    ]
+    assert activity.trails(first, later) == [
+        [Place("INBOX", 10, 1), Place("Archive", 20, 101)],
+        [
+            Place("INBOX", 10, 2),
+            Place("Archive", 20, 102),
+            Place("Trash", 30, 7),
+            Place("INBOX", 10, 55),
+        ],
+        [Place("INBOX", 10, 3), Place("Archive", 20, 103)],
+    ]
+    assert activity.message_count(first) == 3
+
+    marked = entry(1, "flags", folder="Archive", uid_validity=20, uids=[102, 5], add=["$Later"])
+    assert activity.trails(marked, later) == [
+        [Place("Archive", 20, 102), Place("Trash", 30, 7), Place("INBOX", 10, 55)],
+        [Place("Archive", 20, 5)],
+    ]
+    assert activity.message_count(marked) == 2
+
+
+def test_a_message_that_went_somewhere_unrecorded_is_not_followed_further() -> None:
+    # A server that does not say which UIDs the moved messages got.
+    first = move(1, ("INBOX", 10), [(1, None), (2, 102)])
+    later = [
+        # Not the message of the first move: that one's UID in the archive is unknown, and
+        # UID 1 of the inbox is never given to another message.
+        move(2, ("INBOX", 10), [(1, 500)]),
+        move(3, ("Archive", 20), [(102, None)], to=("Trash", 30)),
+        move(4, ("Trash", 30), [(1, 2)], to=("INBOX", 10)),
+    ]
+    assert activity.trails(first, later) == [
+        [Place("INBOX", 10, 1)],
+        [Place("INBOX", 10, 2), Place("Archive", 20, 102)],
+    ]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"moved": "all of them"},
+        {"moved": [3, None, {"uid": "1", "new_uid": 2}], "folder": "INBOX", "uid_validity": 1},
+        {"moved": [{"uid": 1, "new_uid": 2}], "folder": 7, "destination": None},
+        {"uids": [True, "2", None], "folder": "INBOX", "uid_validity": 1},
+        {"uids": 12},
+        {"message_id": 4},
+    ],
+)
+def test_entries_of_an_unexpected_shape_have_no_trails(data: dict[str, object]) -> None:
+    for op in ("move", "flags", "draft", "create_folder", "something new"):
+        strange = entry(1, op, **data)
+        trails = activity.trails(strange, [move(2, ("INBOX", 1), [(1, 5)]), strange])
+        assert all(trail == [] for trail in trails)
+        assert len(trails) in (0, activity.message_count(strange))
 
 
 def test_operations_are_described_and_undone(fake: FakeGateway, client: GatewayClient) -> None:

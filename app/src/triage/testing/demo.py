@@ -10,12 +10,23 @@ from __future__ import annotations
 
 import argparse
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from triage.server import App
 from triage.testing.fake_llm import Call, Reply, ScriptedLlm
 from triage.testing.samples import demo_gateway
+
+#: Words in a request that make the pretend model move what it found, and where to.
+_MOVES = {"archive": "archive", "delete": "trash", "trash": "trash"}
+
+
+def _asked(messages: Sequence[Mapping[str, Any]]) -> str:
+    """The user's latest message, in lower case."""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return str(message.get("content", "")).lower()
+    return ""
 
 
 def pretend_model(request: Mapping[str, Any]) -> Reply:
@@ -31,6 +42,10 @@ def pretend_model(request: Mapping[str, Any]) -> Reply:
         content = str(last["content"])
         if "<search-results>" in content:
             handles = [part.split("]")[0] for part in content.split("[")[1:4]]
+            asked = _asked(messages)
+            for word, destination in _MOVES.items():
+                if word in asked and handles:
+                    return Call("move_messages", {"ids": handles, "destination": destination})
             listed = ", ".join(f"[{handle}]" for handle in handles)
             return f"Here is what I found: {listed}. Open one to read it, or ask me about it."
         return f"Done. {content.splitlines()[0][:200]}"

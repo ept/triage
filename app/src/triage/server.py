@@ -33,12 +33,12 @@ from triage import activity
 from triage.agent import Agent
 from triage.analysis import Analyser
 from triage.chats import ChatStore, Item, decode_key, message_card
-from triage.gateway import GatewayClient, GatewayError, NotFoundError
-from triage.llm import LlmClient, LlmError
+from triage.gateway import GatewayClient, GatewayError, LogEntry, NotFoundError
+from triage.llm import LlmClient, LlmError, LlmLoadingError
 from triage.mime import split_quoted
 from triage.policy import PolicyError, PolicyStore
 from triage.settings import SettingsStore
-from triage.store import MessageSummary, Store
+from triage.store import MessageKey, MessageSummary, Store
 from triage.sync import SyncEngine, SyncSnapshot
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,16 @@ SYNC_INTERVAL = 300.0
 #: The policy is applied automatically only to mail that arrived this recently.
 AUTOMATIC_MAX_AGE = timedelta(days=2)
 MAX_CHAT_TEXT = 20_000
+#: The activity view shows this many operations, the latest ones.
+ACTIVITY_SHOWN = 500
+#: How long the answer to "is the local model there?" is reused: while it is, and while it is
+#: not (when the user is waiting for it, and it may be there a moment later).
+LLM_STATUS_AGE = 10.0
+LLM_STATUS_AGE_WAITING = 2.0
+#: A model that has been loading for this long is reported as a failure, not as loading. A
+#: model of some ten gigabytes is in memory within a minute or two.
+LLM_LOADING_LIMIT = 300.0
+_monotonic = time.monotonic
 
 #: For the document that shows an HTML email inside a sandboxed frame: nothing is loaded from
 #: anywhere, and no script runs, even if the document is opened on its own.
@@ -156,6 +166,9 @@ class App:
         self._cache_lock = threading.Lock()
         self._accounts_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._llm_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._llm_loading_since: float | None = None
+        self._log_lock = threading.Lock()
+        self._log_entries: list[LogEntry] = []
         self.web_dir = web_dir or WEB_DIR
         self.asgi = self._build()
 
@@ -205,6 +218,9 @@ class App:
                 )
                 for summary in fresh:
                     self.apply_policy_to(summary)
+            except LlmLoadingError:
+                self._stopping.wait(5)
+                continue
             except LlmError:
                 self._stopping.wait(30)
                 continue
@@ -296,17 +312,39 @@ class App:
         return names[0] if names else "the user"
 
     def _llm_status(self) -> dict[str, Any]:
+        """Whether the local model can be used, for the status area.
+
+        A model server that was just started answers, but refuses everything until the model
+        is in memory. That is reported as ``loading``, not as an error, unless it goes on for
+        longer than loading can take.
+        """
+        now = _monotonic()
         with self._cache_lock:
             fetched, status = self._llm_cache
-        if status and time.monotonic() - fetched < 10:
+            loading_since = self._llm_loading_since
+        age = LLM_STATUS_AGE if status.get("available") else LLM_STATUS_AGE_WAITING
+        if status and now - fetched < age:
             return status
+        status = {"available": False, "loading": False, "model": None, "error": None}
         try:
             self.llm.forget_model()
-            status = {"available": True, "model": self.llm.model(), "error": None}
+            status.update(available=True, model=self.llm.model())
+            loading_since = None
+        except LlmLoadingError:
+            loading_since = now if loading_since is None else loading_since
+            if now - loading_since < LLM_LOADING_LIMIT:
+                status["loading"] = True
+            else:
+                minutes = round(LLM_LOADING_LIMIT / 60)
+                status["error"] = (
+                    f"the local model has been loading for more than {minutes} minutes"
+                )
         except LlmError as exc:
-            status = {"available": False, "model": None, "error": str(exc)}
+            status["error"] = str(exc)
+            loading_since = None
         with self._cache_lock:
-            self._llm_cache = (time.monotonic(), status)
+            self._llm_cache = (_monotonic(), status)
+            self._llm_loading_since = loading_since
         return status
 
     def _refresh_change_requests(self) -> list[dict[str, Any]]:
@@ -357,6 +395,7 @@ class App:
             Route("/api/messages/{key}/html", self.message_html),
             Route("/api/search", self.search),
             Route("/api/activity", self.activity),
+            Route("/api/activity/{seq:int}/messages", self.activity_messages),
             Route("/api/activity/{seq:int}/undo", self.undo, methods=["POST"]),
             Route("/api/policy", self.policy_endpoint, methods=["GET", "PUT"]),
             Route("/api/policy/history", self.policy_history),
@@ -558,12 +597,31 @@ class App:
 
     # -- activity
 
+    def _log(self) -> list[LogEntry]:
+        """The whole operation log, oldest first.
+
+        The gateway only ever appends to it, so what was read once is kept, and each call
+        asks only for what came after.
+        """
+        with self._log_lock:
+            entries = self._log_entries
+            while True:
+                after = entries[-1].seq if entries else 0
+                page = self.gateway.log(after=after, limit=1000)
+                if page.last_seq < after:
+                    # The gateway's log has begun again (its data was removed).
+                    entries.clear()
+                    continue
+                entries.extend(page.entries)
+                if not page.entries or entries[-1].seq >= page.last_seq:
+                    return list(entries)
+
     def activity(self, request: Request) -> Response:
         try:
             after = int(request.query_params.get("after", "0"))
         except ValueError as exc:
             raise Problem(400, "bad_request", "after must be a number.") from exc
-        page = self.gateway.log(after=after, limit=1000)
+        log = self._log()
         undone = self.chats.undone()
         entries = [
             {
@@ -572,13 +630,43 @@ class App:
                 "account": entry.account,
                 "op": entry.op,
                 "summary": activity.describe(entry),
+                "messages": activity.message_count(entry),
                 "undoable": activity.undoable(entry),
                 "undone": entry.seq in undone,
                 "error": entry.data.get("error"),
             }
-            for entry in page.entries
+            for entry in log[-ACTIVITY_SHOWN:]
+            if entry.seq > after
         ]
-        return JSONResponse({"entries": entries, "last_seq": page.last_seq})
+        return JSONResponse({"entries": entries, "last_seq": log[-1].seq if log else 0})
+
+    def activity_messages(self, request: Request) -> Response:
+        """The messages that an operation was about, where they are now.
+
+        ``missing`` counts those that the app cannot find: moved or deleted since by
+        something other than this app, or not fetched yet.
+        """
+        seq = request.path_params["seq"]
+        log = self._log()
+        entry = next((e for e in log if e.seq == seq), None)
+        if entry is None:
+            raise Problem(404, "not_found", "There is no such entry.")
+        found: list[MessageSummary | None] = []
+        if entry.op == "draft":
+            folder, message_id = entry.data.get("folder"), entry.data.get("message_id")
+            if isinstance(folder, str) and isinstance(message_id, str):
+                found.append(self.store.find_by_message_id(entry.account, folder, message_id))
+        else:
+            for trail in activity.trails(entry, (e for e in log if e.seq > seq)):
+                summary = None
+                for place in reversed(trail):
+                    key = MessageKey(entry.account, place.folder, place.uid_validity, place.uid)
+                    summary = self.store.get_summary(key)
+                    if summary is not None:
+                        break
+                found.append(summary)
+        cards = [message_card(summary) for summary in found if summary is not None]
+        return JSONResponse({"messages": cards, "missing": len(found) - len(cards)})
 
     def undo(self, request: Request) -> Response:
         seq = request.path_params["seq"]

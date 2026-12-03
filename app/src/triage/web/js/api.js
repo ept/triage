@@ -148,6 +148,7 @@ export const api = {
   saveSettings: (changes) => json("PUT", "api/settings", changes),
 
   activity: (after = 0) => json("GET", `api/activity${query({ after })}`),
+  activityMessages: (seq) => json("GET", `api/activity/${segment(seq)}/messages`),
   undo: (seq) => json("POST", `api/activity/${segment(seq)}/undo`, {}),
 
   policy: () => json("GET", "api/policy"),

@@ -3,9 +3,65 @@
 import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
+import { messageCard } from "./message.js";
 import { attempt } from "./shared.js";
 
+/** What the list of an operation's messages says about those that could not be found. */
+function missingText(missing, shown) {
+  if (shown === 0 && missing === 1) {
+    return "The message is no longer where this left it: it was moved or deleted since, " +
+      "outside this app, or the mail has not been fetched again yet.";
+  }
+  const which = shown === 0 ? "These messages are" : `${missing} more ${missing === 1 ? "is" : "are"}`;
+  return `${which} no longer where this left them: moved or deleted since, outside this app, ` +
+    "or the mail has not been fetched again yet.";
+}
+
+/**
+ * The control that shows the messages an operation was about, where they are now, and the
+ * place for them. They are asked for when the user wants to see them, every time: a message
+ * may have been moved on in between.
+ */
+function affectedMessages(entry) {
+  const count = entry.messages || 0;
+  if (!(count > 0)) return [null, null];
+  const what = entry.op === "draft" ? "the draft" : count === 1 ? "the message" : `the ${count} messages`;
+  const list = el("div", { class: "entry-messages card-list", hidden: true });
+  const toggle = el("button", {
+    type: "button",
+    class: "link-button entry-show",
+    text: `Show ${what}`,
+    "aria-expanded": "false",
+    on: {
+      click: async () => {
+        if (!list.hidden) {
+          list.hidden = true;
+          clear(list);
+          toggle.textContent = `Show ${what}`;
+          toggle.setAttribute("aria-expanded", "false");
+          return;
+        }
+        toggle.disabled = true;
+        await attempt(async () => {
+          const { messages, missing } = await api.activityMessages(entry.seq);
+          clear(list);
+          for (const card of messages || []) list.append(messageCard(card));
+          if (missing > 0) {
+            list.append(el("p", { class: "hint", text: missingText(missing, (messages || []).length) }));
+          }
+          list.hidden = false;
+          toggle.textContent = `Hide ${what}`;
+          toggle.setAttribute("aria-expanded", "true");
+        });
+        toggle.disabled = false;
+      },
+    },
+  });
+  return [toggle, list];
+}
+
 function entryView(entry) {
+  const [toggle, messages] = affectedMessages(entry);
   const actions = el("span", { class: "entry-actions" });
   if (entry.undone) {
     actions.append(el("span", { class: "state state-rejected", text: "undone" }));
@@ -30,8 +86,12 @@ function entryView(entry) {
     el("div", { class: "entry-main" },
       el("span", { class: "entry-summary", text: entry.summary || entry.op || "" }),
       actions),
-    el("div", { class: "hint", text: [formatTime(entry.time), entry.account].filter(Boolean).join(" · ") }),
-    entry.error ? el("div", { class: "error-text", text: `Failed: ${entry.error}` }) : null);
+    el("div", { class: "hint entry-meta" },
+      [formatTime(entry.time), entry.account].filter(Boolean).join(" · "),
+      toggle ? " · " : null,
+      toggle),
+    entry.error ? el("div", { class: "error-text", text: `Failed: ${entry.error}` }) : null,
+    messages);
 }
 
 export async function loadActivity() {

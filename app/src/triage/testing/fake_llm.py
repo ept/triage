@@ -76,6 +76,8 @@ class ScriptedLlm:
         self.requests: list[dict[str, Any]] = []
         self.model = "scripted-test-model"
         self.fail_with: tuple[int, str] | None = None
+        self.loading = False
+        """Answer everything the way llama-server does until it has loaded its model."""
         # Before anything else, the assistant asks whether a request is about doing something
         # to every message of a kind. That question is answered from here, not from the
         # script: "no" unless a test says otherwise.
@@ -83,6 +85,9 @@ class ScriptedLlm:
         self.route_requests: list[dict[str, Any]] = []
 
     def handler(self, method: str, path: str, body: bytes) -> FakeResponse:
+        if self.loading:
+            error = {"code": 503, "message": "Loading model", "type": "unavailable_error"}
+            return FakeResponse.json({"error": error}, 503)
         if method == "GET" and path == "/v1/models":
             return FakeResponse.json({"data": [{"id": self.model}]})
         if method == "POST" and path == "/v1/chat/completions":

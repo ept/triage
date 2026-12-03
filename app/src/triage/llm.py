@@ -31,6 +31,13 @@ class LlmUnavailableError(LlmError):
     """The model server cannot be reached, or none is configured."""
 
 
+class LlmLoadingError(LlmUnavailableError):
+    """The model server runs, but is still reading the model into memory.
+
+    That takes from seconds to minutes after the server was started, and is over by itself.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class ToolCall:
     id: str
@@ -137,7 +144,7 @@ class LlmClient:
                 f"the local model cannot be reached: {type(exc).__name__}"
             ) from exc
         if response.status_code != 200:
-            raise LlmUnavailableError(_error_text(response))
+            raise _unavailable(response)
         try:
             name = str(response.json()["data"][0]["id"])
         except (ValueError, LookupError, TypeError) as exc:
@@ -207,10 +214,9 @@ class LlmClient:
             if response.status_code != 200:
                 response.read()
                 self.forget_model()
-                error = _error_text(response)
                 if response.status_code in (502, 503, 504):
-                    raise LlmUnavailableError(error)
-                raise LlmError(error)
+                    raise _unavailable(response)
+                raise LlmError(_error_text(response))
             yield from self._read_stream(response)
         except httpx.HTTPError as exc:
             raise LlmUnavailableError(
@@ -302,6 +308,31 @@ def _describe_error(error: object) -> str:
         if isinstance(message, str):
             return f"the local model reported an error: {message[:300]}"
     return "the local model reported an error"
+
+
+def _is_loading(response: httpx.Response) -> bool:
+    """Whether this is llama-server saying that it has not finished loading the model.
+
+    It answers every request with status 503 until then, and this body:
+    ``{"error": {"code": 503, "message": "Loading model", "type": "unavailable_error"}}``.
+    """
+    if response.status_code != 503:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and message.strip().lower().startswith("loading model")
+
+
+def _unavailable(response: httpx.Response) -> LlmUnavailableError:
+    if _is_loading(response):
+        return LlmLoadingError("the local model is still loading")
+    return LlmUnavailableError(_error_text(response))
 
 
 def _error_text(response: httpx.Response) -> str:

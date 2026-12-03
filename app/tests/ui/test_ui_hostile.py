@@ -6,6 +6,8 @@ link, and even an email whose HTML was not sanitised at all stays confined to it
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from conftest import Session
 from playwright.sync_api import Page, expect
@@ -82,6 +84,9 @@ def test_hostile_text_is_shown_as_text_everywhere(hostile_ui: Session) -> None:
     page.locator("#nav [data-view=activity]").click()
     expect(page.locator("#activity-list .entry").first).to_contain_text("<script>")
     expect(page.locator("#activity-list .error-text").first).to_contain_text("<img src=x")
+    moved = page.locator("#activity-list .entry", has_text="Moved 3 messages")
+    moved.get_by_role("button", name="Show the 3 messages").click()
+    expect(moved.locator(".message-card").first).to_contain_text("Budget figures <img src=x")
     assert_inert(ui, page)
 
     page.locator("#nav [data-view=policy]").click()
@@ -106,7 +111,7 @@ def test_hostile_text_is_shown_as_text_everywhere(hostile_ui: Session) -> None:
     # --- A failing request, whose error message is hostile too.
     ui.backend.fail_next("POST", "/api/activity/7/undo", 502, "imap_error", "No." + HOSTILE)
     page.locator("#nav [data-view=activity]").click()
-    page.locator("#activity-list").get_by_role("button").first.click()
+    page.locator("#activity-list").get_by_role("button", name=re.compile("Undo")).first.click()
     expect(page.locator("#error-bar")).to_contain_text("No. <img src=x")
     assert_inert(ui, page)
 

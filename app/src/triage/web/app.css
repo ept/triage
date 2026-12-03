@@ -154,11 +154,20 @@ textarea {
 .status { margin-top: auto; font-size: 0.88rem; }
 .account { margin-bottom: 0.4rem; }
 .account-address { overflow-wrap: anywhere; }
-.sync progress { width: 100%; height: 0.5rem; }
+/* The bar for a download of mail: thin, in the colours of the page, and drawn here rather
+   than by the system, whose bars shimmer. */
+.sync progress {
+  display: block; width: 100%; height: 3px; margin: 0.25rem 0; border: 0; border-radius: 2px;
+  appearance: none; -webkit-appearance: none; background: var(--border); overflow: hidden;
+}
+.sync progress::-webkit-progress-bar { background: var(--border); }
+.sync progress::-webkit-progress-value { background: var(--muted); }
+.sync progress::-moz-progress-bar { background: var(--muted); }
 .llm { margin-top: 0.4rem; }
 .dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 50%; margin-right: 0.4rem; }
 .dot.ok { background: #3f9d5d; }
 .dot.bad { background: var(--danger); }
+.dot.wait { background: #c9952c; }
 
 /* ---------- notices and errors ---------- */
 
@@ -255,6 +264,9 @@ textarea {
 .activity-list .entry { padding: 0.55rem 0.2rem; border-bottom: 1px solid var(--border); }
 .entry-main { display: flex; gap: 0.8rem; align-items: baseline; }
 .entry-summary { flex: 1; overflow-wrap: anywhere; }
+.entry-show { font-size: inherit; }
+.entry-messages { margin: 0.4rem 0 0.2rem; }
+.entry-messages .hint { margin: 0.3rem 0 0; }
 
 /* ---------- policy ---------- */
 

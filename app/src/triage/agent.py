@@ -39,7 +39,14 @@ from triage.gateway import (
     MessageRef,
     Recipient,
 )
-from triage.llm import ChatResult, LlmClient, LlmError, LlmUnavailableError, ToolCall
+from triage.llm import (
+    ChatResult,
+    LlmClient,
+    LlmError,
+    LlmLoadingError,
+    LlmUnavailableError,
+    ToolCall,
+)
 from triage.mime import split_quoted
 from triage.policy import PolicyError, PolicyStore
 from triage.reply import ReplyStyle, attribution_line, style_of_account, time_zone, with_quote
@@ -529,6 +536,14 @@ class Agent:
         yield AgentEvent("item", user_item.to_json())
         try:
             yield from self._run(conversation_id, text, first_call=self._route(text))
+        except LlmLoadingError:
+            yield AgentEvent(
+                "error",
+                {
+                    "message": "The model on this computer is still loading. "
+                    "Ask again when the status says that it is ready."
+                },
+            )
         except LlmUnavailableError:
             yield AgentEvent(
                 "error",

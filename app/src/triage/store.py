@@ -856,6 +856,37 @@ class Store:
             content_hash=bytes(row[21]),
         )
 
+    def get_summary(self, key: MessageKey) -> MessageSummary | None:
+        """What a list shows of one message, or None if it is not cached."""
+        row = (
+            self._index()
+            .execute(
+                f"SELECT {_SUMMARY_COLUMNS} "  # noqa: S608
+                "FROM messages m JOIN folders f ON f.id = m.folder_id "
+                "WHERE f.account = ? AND f.name = ? AND f.uid_validity = ? AND m.uid = ?",
+                (key.account, key.folder, key.uid_validity, key.uid),
+            )
+            .fetchone()
+        )
+        return None if row is None else _summary(row)
+
+    def find_by_message_id(
+        self, account: str, folder: str, message_id: str
+    ) -> MessageSummary | None:
+        """The message in a folder that carries this Message-ID (the newest, if several do)."""
+        row = (
+            self._index()
+            .execute(
+                f"SELECT {_SUMMARY_COLUMNS} FROM message_refs r "  # noqa: S608
+                "JOIN messages m ON m.id = r.message JOIN folders f ON f.id = m.folder_id "
+                "WHERE r.ref = ? AND m.message_id = r.ref AND f.account = ? AND f.name = ? "
+                "ORDER BY m.uid DESC LIMIT 1",
+                (clean_text(message_id), account, folder),
+            )
+            .fetchone()
+        )
+        return None if row is None else _summary(row)
+
     def get_raw(self, key: MessageKey) -> bytes | None:
         """The raw message exactly as the server delivered it."""
         row = (

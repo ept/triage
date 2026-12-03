@@ -327,6 +327,29 @@ def test_get_message(filled: Store) -> None:
     assert filled.get_message(key(99)) is None
 
 
+def test_summary_of_one_message_and_finding_it_by_its_message_id(filled: Store) -> None:
+    summary = filled.get_summary(key(4))
+    assert summary is not None
+    assert summary.key == key(4)
+    assert summary.subject == "Invoice 2026-117"
+    assert summary.preview == "Payment is due next week."
+    assert summary == filled.list_folder("work", "INBOX", limit=1)[0]
+    assert filled.get_summary(key(99)) is None
+    assert filled.get_summary(MessageKey("work", "INBOX", VALIDITY + 1, 4)) is None
+
+    found = filled.find_by_message_id("work", "INBOX", "<inv117@example.com>")
+    assert found is not None
+    assert found.key == key(4)
+    assert filled.find_by_message_id("work", "Sent", "<inv117@example.com>") is None
+    assert filled.find_by_message_id("home", "INBOX", "<inv117@example.com>") is None
+    assert filled.find_by_message_id("work", "INBOX", "<nothing@example.com>") is None
+    # A message that only refers to that Message-ID does not carry it.
+    assert filled.find_by_message_id("home", "INBOX", "<l1@example.net>") is None
+    sent = filled.find_by_message_id("work", "Sent", "<l2@example.org>")
+    assert sent is not None
+    assert sent.key == MessageKey("work", "Sent", VALIDITY, 1)
+
+
 def test_raw_round_trip_and_parsed_form(filled: Store) -> None:
     raw = make_message(html="<p>Ten new <b>examples</b></p>", text="Ten new examples\n")
     filled.add_messages("work", "Archive", VALIDITY, [new(5, raw)])

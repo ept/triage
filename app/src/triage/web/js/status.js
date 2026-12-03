@@ -7,11 +7,29 @@ import { attempt } from "./shared.js";
 
 const IDLE_INTERVAL = 5000;
 const SYNCING_INTERVAL = 1000;
+// While the local model is not there (loading, or not reachable yet), so that it is seen to
+// be ready soon after it is.
+const WAITING_INTERVAL = 2000;
 // A single request for the status can fail for reasons that are over a moment later (the
 // relay in front of the app lost a connection, the app is being restarted after an update).
 // What is shown stays as it is, and the request is repeated after this long; only when that
 // fails too is the failure shown in place of the status.
 const RETRY_INTERVAL = 1000;
+
+// A routine check for new mail comes every few minutes, takes a second or two, and mostly
+// finds nothing. Nothing is shown of one unless it takes longer than this, the user asked for
+// it, or no check has finished yet; the status just says when mail was last checked.
+const QUIET_CHECK = 4000;
+// After the user asked for a check, the next one is shown from its start; it may begin a
+// moment after the request, so the request is remembered for this long.
+const ASKED_FOR = 10000;
+
+// What the last check that has finished reported.
+let lastIdleSync = null;
+// When this page first saw the check that is running now.
+let runningSince = null;
+// When the user last asked for a check.
+let askedAt = null;
 
 // Notices the user has dismissed, by time and text.
 const dismissed = new Set();
@@ -19,12 +37,26 @@ let timer = null;
 // How many requests for the status have failed in a row.
 let failures = 0;
 
-function accountsView(status) {
+/** What to show of the mail check: the one that is running, or still the last one. */
+function shownSync(sync, now = Date.now()) {
+  if (sync?.state !== "running") {
+    if (runningSince !== null) askedAt = null;
+    runningSince = null;
+    lastIdleSync = sync || null;
+    return sync;
+  }
+  runningSince ??= now;
+  const asked = askedAt !== null && now - askedAt < ASKED_FOR;
+  const quiet = Boolean(lastIdleSync?.finished) && !asked && now - runningSince < QUIET_CHECK;
+  return quiet ? lastIdleSync : sync;
+}
+
+function accountsView(status, sync) {
   const list = el("ul", { class: "plain-list accounts" });
   for (const account of status.accounts || []) {
     const inbox = (status.counts || []).find(
       (c) => c.account === account.id && String(c.folder).toUpperCase() === "INBOX");
-    const failure = (status.sync?.accounts || []).find((a) => a.account === account.id)?.error;
+    const failure = (sync?.accounts || []).find((a) => a.account === account.id)?.error;
     list.append(el("li", { class: "account" },
       el("div", { class: "account-address", text: account.address || account.id }),
       inbox
@@ -45,20 +77,21 @@ function syncView(sync) {
     const total = sync.messages_total || 0;
     const done = Math.min(sync.messages_done || 0, total);
     view.append(
-      el("div", { class: "hint", text: total ? `Fetching mail: ${done} of ${total}` : "Checking for mail…" }),
-      el("progress", {
-        id: "sync-progress",
-        max: total || null,
-        value: total ? done : null,
-        "aria-label": "Mail download progress",
+      el("div", { class: "hint", text: total ? `Fetching mail: ${done} of ${total}` : "Checking for mail…" }));
+    // A bar only when there is something to measure. One without a value would be drawn by
+    // the browser as a moving stripe, which is a lot of motion for "nothing new yet".
+    if (total) {
+      view.append(el("progress", {
+        id: "sync-progress", max: total, value: done, "aria-label": "Mail download progress",
       }));
-    const active = [];
-    for (const account of sync.accounts || []) {
-      for (const folder of account.folders || []) {
-        if (folder.state === "fetching" || folder.state === "listing") active.push(folder.folder);
+      const active = [];
+      for (const account of sync.accounts || []) {
+        for (const folder of account.folders || []) {
+          if (folder.state === "fetching") active.push(folder.folder);
+        }
       }
+      if (active.length) view.append(el("div", { class: "hint", text: active.slice(0, 3).join(", ") }));
     }
-    if (active.length) view.append(el("div", { class: "hint", text: active.slice(0, 3).join(", ") }));
   } else if (sync.finished) {
     view.append(el("div", { class: "hint", text: `Mail checked ${formatTime(sync.finished)}` }));
   } else {
@@ -75,6 +108,12 @@ function llmView(llm) {
     return el("div", { class: "llm ok" },
       el("span", { class: "dot ok", "aria-hidden": "true" }),
       el("span", { text: `Local model ready${llm.model ? `: ${llm.model}` : ""}` }));
+  }
+  // Its server has been started and is reading the model into memory: not a failure.
+  if (llm?.loading) {
+    return el("div", { class: "llm loading" },
+      el("span", { class: "dot wait", "aria-hidden": "true" }),
+      el("span", { text: "Local model loading…" }));
   }
   return el("div", { class: "llm" },
     el("span", { class: "dot bad", "aria-hidden": "true" }),
@@ -112,8 +151,9 @@ function setBadge(id, count) {
 }
 
 function render(status) {
-  clear(byId("status-body")).append(accountsView(status), syncView(status.sync), llmView(status.llm));
-  byId("sync-now").disabled = status.sync?.state === "running";
+  const sync = shownSync(status.sync);
+  clear(byId("status-body")).append(accountsView(status, sync), syncView(sync), llmView(status.llm));
+  byId("sync-now").disabled = sync?.state === "running";
   renderNotices(status.notices);
   setBadge("badge-coding", status.pending_change_requests);
   setBadge("badge-policy", status.pending_policy_proposals);
@@ -126,6 +166,7 @@ async function poll() {
     failures = 0;
     render(status);
     if (status.sync?.state === "running") interval = SYNCING_INTERVAL;
+    else if (status.llm && !status.llm.available) interval = WAITING_INTERVAL;
   } catch (error) {
     failures += 1;
     // A session that has ended does not come back by asking again.
@@ -145,6 +186,7 @@ export function refreshStatus() {
 
 export function initStatus() {
   byId("sync-now").addEventListener("click", async () => {
+    askedAt = Date.now();
     await attempt(() => api.sync());
     refreshStatus();
   });

@@ -429,7 +429,7 @@ def test_activity_and_undo(ui: Session) -> None:
     # Newest first.
     expect(entries.first).to_contain_text("Moved 1 message from INBOX to Trash")
     expect(entries.first).to_contain_text("Failed: the IMAP server refused the command")
-    expect(entries.first.get_by_role("button")).to_have_count(0)
+    expect(entries.first.get_by_role("button", name=re.compile("Undo"))).to_have_count(0)
 
     moved = page.locator(".entry", has_text="Moved 3 messages from INBOX to Archive")
     expect(page.locator(".entry", has_text="Marked 2 messages as read")).to_contain_text("undone")
@@ -438,7 +438,7 @@ def test_activity_and_undo(ui: Session) -> None:
     ).to_have_count(1)
     moved.get_by_role("button", name=re.compile("Undo")).click()
     expect(moved).to_contain_text("undone")
-    expect(moved.get_by_role("button")).to_have_count(0)
+    expect(moved.get_by_role("button", name=re.compile("Undo"))).to_have_count(0)
     assert ui.backend.seen("POST", "/api/activity/7/undo") == [{}]
     ui.assert_clean()
 
@@ -504,6 +504,102 @@ def test_a_new_request_to_the_coding_agent_is_a_feature_request(ui: Session) -> 
     assert ui.backend.seen("POST", "/api/coding/requests") == [
         {"kind": "feature", "text": "Add a search box."}
     ]
+
+
+def test_the_messages_of_an_operation_can_be_looked_at(ui: Session) -> None:
+    page = ui.open("#activity")
+    moved = page.locator(".entry", has_text="Moved 3 messages from INBOX to Archive")
+    show = moved.get_by_role("button", name="Show the 3 messages")
+    expect(show).to_have_attribute("aria-expanded", "false")
+    expect(moved.locator(".message-card")).to_have_count(0)
+    assert ui.backend.seen("GET", "/api/activity/7/messages") == []
+    show.click()
+    cards = moved.locator(".message-card")
+    expect(cards).to_have_count(2)
+    expect(cards.first).to_contain_text("Budget figures")
+    expect(moved.locator(".entry-messages")).to_contain_text(
+        "1 more is no longer where this left them"
+    )
+    hide = moved.get_by_role("button", name="Hide the 3 messages")
+    expect(hide).to_have_attribute("aria-expanded", "true")
+    # A message opens as it does everywhere else.
+    cards.first.click()
+    expect(page.locator("#viewer .viewer-subject")).to_contain_text("Budget figures")
+    hide.click()
+    expect(moved.locator(".message-card")).to_have_count(0)
+    expect(moved.get_by_role("button", name="Show the 3 messages")).to_be_visible()
+
+    # One whose only message is gone, and one that is about a draft.
+    failed = page.locator(".entry", has_text="Moved 1 message from INBOX to Trash")
+    failed.get_by_role("button", name="Show the message").click()
+    expect(failed.locator(".entry-messages")).to_contain_text(
+        "The message is no longer where this left it"
+    )
+    draft = page.locator(".entry", has_text="Wrote a draft reply")
+    draft.get_by_role("button", name="Show the draft").click()
+    expect(draft.locator(".message-card")).to_contain_text("Lunch on Thursday?")
+    ui.assert_clean()
+
+
+def test_a_model_that_is_still_loading_is_not_reported_as_a_failure(ui: Session) -> None:
+    ui.backend.llm.update(available=False, loading=True, model=None)
+    page = ui.open("#chat")
+    llm = page.locator("#status-body .llm")
+    expect(llm).to_contain_text("Local model loading")
+    expect(llm.locator(".dot.wait")).to_have_count(1)
+    expect(llm.locator(".error-text")).to_have_count(0)
+    expect(llm).not_to_contain_text("not available")
+    # It is asked more often than usual, so that it is seen to be ready soon after it is.
+    ui.backend.llm.update(available=True, loading=False, model="stub-model")
+    expect(llm).to_contain_text("Local model ready: stub-model", timeout=3500)
+
+    # Loading for too long, or failing in any other way, is still reported.
+    ui.backend.llm.update(available=False, model=None, error="the model server has gone")
+    expect(llm).to_contain_text("Local model not available", timeout=8000)
+    expect(llm.locator(".error-text")).to_contain_text("the model server has gone")
+    # And a model that comes back is seen as soon as one that has loaded.
+    ui.backend.llm.update(available=True, model="stub-model", error=None)
+    expect(llm).to_contain_text("Local model ready: stub-model", timeout=3500)
+    ui.assert_clean()
+
+
+def test_a_routine_check_for_mail_is_not_shown_unless_it_takes_long(ui: Session) -> None:
+    page = ui.open("#chat")
+    status = page.locator("#status-body")
+    expect(status).to_contain_text("Mail checked")
+    page.evaluate(
+        """() => {
+          window.statusTexts = [];
+          new MutationObserver(() => {
+            window.statusTexts.push({
+              text: document.getElementById("status-body").textContent,
+              bars: document.querySelectorAll("#status-body progress").length,
+              disabled: document.getElementById("sync-now").disabled,
+              at: Date.now(),
+            });
+          }).observe(document.getElementById("status-body"), { childList: true, subtree: true });
+        }"""
+    )
+    ui.backend.sync_checking = True
+    # The page learns of the check with its next request (they are 5 s apart), shows nothing
+    # of it for 4 s, and then says that mail is being checked, in words only.
+    expect(status).to_contain_text("Checking for mail", timeout=12_000)
+    expect(page.locator("#sync-now")).to_be_disabled()
+    expect(status).not_to_contain_text("Mail checked")
+    seen = page.evaluate("() => window.statusTexts")
+    quiet = [entry for entry in seen if "Checking for mail" not in entry["text"]]
+    shown = [entry for entry in seen if "Checking for mail" in entry["text"]]
+    # While it was not shown, the status was drawn several times (once a second), unchanged.
+    assert len(quiet) >= 3, seen
+    assert all("Mail checked" in entry["text"] and not entry["disabled"] for entry in quiet), seen
+    assert shown[0]["at"] - quiet[1]["at"] >= 2500, seen
+    assert all(entry["bars"] == 0 for entry in seen), seen
+    # The failure of the last check stays in view meanwhile.
+    assert all("did not answer in time" in entry["text"] for entry in quiet), seen
+
+    ui.backend.sync_checking = False
+    expect(status).to_contain_text("Mail checked")
+    ui.assert_clean()
 
 
 def test_notices_and_sync(ui: Session) -> None:
