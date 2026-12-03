@@ -84,6 +84,29 @@ def test_messages_are_followed_through_later_moves() -> None:
     assert activity.message_count(marked) == 2
 
 
+def test_a_message_is_followed_from_a_place_where_it_once_was() -> None:
+    log = [
+        move(1, ("INBOX", 10), [(5, 71), (6, 72)], to=("Trash", 20)),
+        move(2, ("INBOX", 10), [(7, 73)], to=("Trash", 20), account="home"),
+        move(3, ("Trash", 20), [(72, 8)], to=("INBOX", 10)),
+        move(4, ("INBOX", 10), [(8, None)], to=("Archive", 30)),
+    ]
+    assert activity.follow("work", Place("INBOX", 10, 5), log) == [
+        Place("INBOX", 10, 5),
+        Place("Trash", 20, 71),
+    ]
+    # There and back again; where the last move put it, the server did not say.
+    assert activity.follow("work", Place("INBOX", 10, 6), log) == [
+        Place("INBOX", 10, 6),
+        Place("Trash", 20, 72),
+        Place("INBOX", 10, 8),
+    ]
+    # From a later place, only what came after; another account's messages are not this one.
+    assert activity.follow("work", Place("Trash", 20, 72), log)[1:] == [Place("INBOX", 10, 8)]
+    assert activity.follow("work", Place("INBOX", 10, 7), log) == [Place("INBOX", 10, 7)]
+    assert activity.follow("work", Place("INBOX", 11, 5), log) == [Place("INBOX", 11, 5)]
+
+
 def test_a_message_that_went_somewhere_unrecorded_is_not_followed_further() -> None:
     # A server that does not say which UIDs the moved messages got.
     first = move(1, ("INBOX", 10), [(1, None), (2, 102)])

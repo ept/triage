@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from triage.agent import TOOLS, Agent, AgentEvent, build_context, neutralise
-from triage.chats import ChatStore
+from triage.chats import ChatStore, encode_key
 from triage.gateway import GatewayClient
 from triage.llm import LlmClient
 from triage.mime import parse_message
@@ -518,6 +518,10 @@ def test_policy_is_applied_to_a_new_message(setup: Setup) -> None:
     assert items[0]["text"] == "New message: Invoice 1042"
     assert items[0]["messages"][0]["subject"] == "Invoice 1042"
     assert items[1]["tool"]["summary"] == "Moved 1 message to Archive"
+    # The line about what was done carries the message, for a link to it: under the key it
+    # had (the app follows it from there), and with the folder it went to.
+    assert [c["key"] for c in items[1]["messages"]] == [encode_key(key)]
+    assert items[1]["messages"][0]["folder"] == "Archive"
 
 
 def test_nothing_is_recorded_when_no_rule_applies(setup: Setup) -> None:

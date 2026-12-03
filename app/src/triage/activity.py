@@ -134,6 +134,25 @@ def trails(entry: LogEntry, later: Iterable[LogEntry]) -> list[list[Place]]:
     return result
 
 
+def follow(account: str, place: Place, log: Iterable[LogEntry]) -> list[Place]:
+    """The places a message has been, the latest last, starting from one where it once was.
+
+    ``log`` is the operation log, in order. Like :func:`trails`, this follows only the moves
+    made through this app. A link to a message names the place where the message was when
+    the link was made; this is how such a link still finds the message after, say, the
+    policy has moved it to the trash.
+    """
+    trail = [place]
+    for entry in log:
+        if entry.op != "move" or entry.account != account:
+            continue
+        for before, after in _moves(entry):
+            if before == trail[-1] and after is not None:
+                trail.append(after)
+                break
+    return trail
+
+
 def _moved_pairs(data: Mapping[str, Any]) -> list[tuple[int, int]] | None:
     moved = data.get("moved")
     if not isinstance(moved, list) or not moved:

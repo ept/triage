@@ -90,7 +90,7 @@ def test_conversation_shows_every_kind_of_item(ui: Session) -> None:
 
     expect(items.locator(".proposal .diff-add")).to_have_text("+Always flag mail from Kim.")
     expect(items.locator(".proposal .diff-remove")).to_have_text("-Flag nothing.")
-    expect(items.locator(".notice-line").last).to_have_text(
+    expect(items.locator(".notice-line", has_text="The policy").last).to_have_text(
         "The policy was applied to 4 new messages."
     )
     ui.assert_clean()
@@ -247,6 +247,28 @@ def test_message_viewer(ui: Session) -> None:
     viewer.get_by_role("button", name="Close message").click()
     expect(viewer).to_be_hidden()
     ui.assert_clean()
+
+
+def test_what_was_done_to_a_message_links_to_the_message(ui: Session) -> None:
+    page = ui.open("#chat/1")
+    viewer = page.locator("#viewer")
+
+    # The line that says what was done has a link, not a folded list of one.
+    moved = page.locator(".item-tool", has_text="Moved 1 message to Trash")
+    expect(moved.locator(".tool-cards")).to_have_count(0)
+    moved.get_by_role("button", name="Show the message").click()
+    expect(viewer.locator(".viewer-subject")).to_contain_text("Lunch on Thursday?")
+    page.keyboard.press("Escape")
+    expect(viewer).to_be_hidden()
+
+    # So has the line that says which message arrived.
+    arrived = page.locator(".item-notice", has_text="New message: Lunch on Thursday?")
+    arrived.get_by_role("button", name="Show the message").click()
+    expect(viewer.locator(".viewer-subject")).to_contain_text("Lunch on Thursday?")
+
+    # A notice that is not about a message has none.
+    other = page.locator(".item-notice", has_text="The policy was applied")
+    expect(other.get_by_role("button")).to_have_count(0)
 
 
 def test_in_the_wrapper_links_in_emails_ask_for_a_window(ui: Session) -> None:

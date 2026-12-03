@@ -32,7 +32,7 @@ from starlette.staticfiles import StaticFiles
 from triage import activity
 from triage.agent import Agent
 from triage.analysis import Analyser
-from triage.chats import ChatStore, Item, decode_key, message_card
+from triage.chats import ChatStore, Item, decode_key, encode_key, message_card
 from triage.gateway import GatewayClient, GatewayError, LogEntry, NotFoundError
 from triage.llm import LlmClient, LlmError, LlmLoadingError
 from triage.mime import split_quoted
@@ -527,14 +527,45 @@ class App:
 
     # -- messages
 
-    def _key(self, request: Request) -> Any:
+    def _key(self, request: Request) -> MessageKey:
         key = decode_key(request.path_params["key"])
         if key is None:
             raise Problem(404, "not_found", "There is no such message.")
         return key
 
-    def message(self, request: Request) -> Response:
+    def _locate(self, request: Request) -> MessageKey:
+        """Where the message that a link names is now.
+
+        A link names the place where a message was when the link was made. If the message
+        has since been moved through this app (by the assistant, by the policy, or by an
+        undo), the operation log says where it went.
+        """
         key = self._key(request)
+        if self.store.get_summary(key) is not None:
+            return key
+        try:
+            log = self._log()
+        except GatewayError:
+            log = []
+        place = activity.Place(key.folder, key.uid_validity, key.uid)
+        trail = activity.follow(key.account, place, log)
+        for later in reversed(trail[1:]):
+            moved = MessageKey(key.account, later.folder, later.uid_validity, later.uid)
+            if self.store.get_summary(moved) is not None:
+                return moved
+        if len(trail) > 1:
+            # The mail is fetched a moment after it was changed; make sure that it will be.
+            self._sync_wanted.set()
+            raise Problem(
+                404,
+                "not_found",
+                f"The message was moved to {trail[-1].folder}, and the mail there has not "
+                "been fetched again yet. Try again in a moment.",
+            )
+        raise Problem(404, "not_found", "The message is no longer in this folder.")
+
+    def message(self, request: Request) -> Response:
+        key = self._locate(request)
         message = self.store.get_message(key)
         if message is None:
             raise Problem(404, "not_found", "The message is no longer in this folder.")
@@ -544,7 +575,8 @@ class App:
         result = analysis.result if analysis and "summary" in analysis.result else None
         return JSONResponse(
             {
-                "key": request.path_params["key"],
+                # Where the message is now, which may not be where the link said.
+                "key": encode_key(key),
                 "account": key.account,
                 "folder": key.folder,
                 "subject": message.subject,
@@ -570,7 +602,7 @@ class App:
         )
 
     def message_html(self, request: Request) -> Response:
-        parsed = self.store.get_parsed(self._key(request))
+        parsed = self.store.get_parsed(self._locate(request))
         if parsed is None or not parsed.html:
             raise Problem(404, "not_found", "The message has no HTML part.")
         return HTMLResponse(

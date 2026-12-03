@@ -96,6 +96,7 @@ class Outcome:
     """What the user is told (one line)."""
     ok: bool = True
     cards: list[dict[str, Any]] = field(default_factory=list)
+    """Messages to show with the result: what was found or read, or what was acted on."""
     change_request: dict[str, Any] | None = None
     policy_proposal: dict[str, Any] | None = None
     final_text: str | None = None
@@ -1073,6 +1074,7 @@ class _Context:
             raise ToolError("a destination is needed")
         moved = 0
         names = set()
+        cards = []
         for (account, folder, uid_validity), group in self._by_folder(messages).items():
             target = self._destination(account, destination.strip())
             if target == folder:
@@ -1081,12 +1083,18 @@ class _Context:
             result = self.gateway.move_messages(account, folder, uid_validity, uids, target)
             gone = [m.uid for m in result.moved]
             self.store.remove_messages(account, folder, uid_validity, gone)
+            for message in group:
+                if message.key.uid in gone:
+                    # The card names the place the message has left: the app follows it from
+                    # there when the user opens it. What it shows is where the message went.
+                    cards.append({**message_card(message, self._handle(message)), "folder": target})
             moved += len(gone)
             names.add(target)
         where = ", ".join(sorted(names))
         return Outcome(
             f"Moved {_plural(moved, 'message')} to {where}.",
             f"Moved {_plural(moved, 'message')} to {where}",
+            cards=cards,
             changed_mail=True,
         )
 
@@ -1127,7 +1135,9 @@ class _Context:
             updated = {m.key.uid: (set(m.flags) | set(add)) - set(remove) for m in group}
             self.store.update_flags(account, folder, uid_validity, updated)
         text = f"Marked {_plural(len(changing), 'message')} as {what}"
-        return Outcome(f"{text}.", text, changed_mail=True)
+        after = [self.store.get_summary(m.key) or m for m in changing]
+        cards = [message_card(m, self._handle(m)) for m in after]
+        return Outcome(f"{text}.", text, cards=cards, changed_mail=True)
 
     def tool_flag_messages(self, arguments: dict[str, Any]) -> Outcome:
         messages = self._messages(arguments.get("ids"))
@@ -1176,6 +1186,7 @@ class _Context:
         return Outcome(
             f"A draft reply to {names} was saved in {draft.folder}. It has not been sent.",
             f"Saved a draft reply to {_one_line(names, 80)} in {draft.folder}",
+            cards=[message_card(message, self._handle(message))],
             changed_mail=True,
         )
 

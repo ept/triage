@@ -13,8 +13,10 @@ import pytest
 from starlette.testclient import TestClient
 
 from triage import server
+from triage.chats import encode_key
 from triage.gateway import Recipient
 from triage.server import KEEP_ALIVE_SECONDS, App
+from triage.store import MessageKey
 from triage.testing.fake_gateway import FakeGateway
 from triage.testing.fake_llm import Call, ScriptedLlm
 from triage.testing.samples import ALEX, KIM, make_message
@@ -584,6 +586,54 @@ def test_background_threads_sync_and_analyse(tmp_path: Path, fake: FakeGateway) 
         assert analysis.result["needs_reply"] is True
     finally:
         env.app.close()
+
+
+def test_a_link_to_a_message_still_works_after_the_message_was_moved(setup: Setup) -> None:
+    setup.http.put("/api/policy", json={"text": "Move newsletters to the trash."})
+    setup.http.put("/api/settings", json={"apply_policy_automatically": True})
+    newsletter = setup.app.store.search("newsletter")[0]
+    setup.scripted.replies += [
+        Call("move_messages", {"ids": ["m1"], "destination": "trash"}),
+        "Moved [m1] to the trash, as the rule about newsletters says.",
+    ]
+    assert setup.app.apply_policy_to(newsletter) is True
+
+    # Every line of the record is about the message at the place where it arrived.
+    conversation = setup.http.get("/api/conversations").json()["conversations"][0]
+    items = setup.http.get(f"/api/conversations/{conversation['id']}").json()["items"]
+    assert [i["role"] for i in items] == ["notice", "tool", "assistant"]
+    old = encode_key(newsletter.key)
+    assert [[c["key"] for c in i["messages"]] for i in items[:2]] == [[old], [old]]
+
+    # Until the mail has been fetched again, the app knows where the message went, but has
+    # nothing to show.
+    early = setup.http.get(f"/api/messages/{old}")
+    assert early.status_code == 404
+    assert "moved to Trash" in early.json()["error"]["message"]
+
+    assert setup.app.sync.sync_all().errors == []
+    shown = setup.http.get(f"/api/messages/{old}")
+    assert shown.status_code == 200, shown.text
+    body = shown.json()
+    assert (body["subject"], body["folder"]) == ("Newsletter", "Trash")
+    # The answer names the message where it is now, and both names lead to its HTML.
+    assert body["key"] != old
+    assert setup.http.get(f"/api/messages/{body['key']}").json()["folder"] == "Trash"
+    for key in (old, body["key"]):
+        assert "<b>Robin</b>" in setup.http.get(f"/api/messages/{key}/html").text
+
+    # Moved back by an undo, it is followed there too, from either of its earlier places.
+    assert setup.http.post("/api/activity/1/undo").status_code == 200
+    assert setup.app.sync.sync_all().errors == []
+    for key in (old, body["key"]):
+        assert setup.http.get(f"/api/messages/{key}").json()["folder"] == "INBOX"
+
+    # A message that was never there, or that went away outside the app, is simply not found.
+    gone = encode_key(MessageKey("work", "INBOX", newsletter.key.uid_validity, 999))
+    missing = setup.http.get(f"/api/messages/{gone}")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["message"] == "The message is no longer in this folder."
+    assert setup.http.get(f"/api/messages/{gone}/html").status_code == 404
 
 
 def test_settings(setup: Setup) -> None:

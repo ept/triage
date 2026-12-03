@@ -212,6 +212,21 @@ class StubBackend:
                         policy_proposal=self.proposal,
                     ),
                     self._item("notice", t("The policy was applied to 4 new messages.")),
+                    # As in the conversation "Automatic actions": a message arrived, and
+                    # something was done to it.
+                    self._item(
+                        "notice", t("New message: Lunch on Thursday?"), messages=[self.cards["m3"]]
+                    ),
+                    self._item(
+                        "tool",
+                        "",
+                        tool={
+                            "name": "move_messages",
+                            "summary": t("Moved 1 message to Trash"),
+                            "ok": True,
+                        },
+                        messages=[self.cards["m3"]],
+                    ),
                 ],
             }
         }

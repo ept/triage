@@ -38,6 +38,28 @@ function markdownOptions() {
   return { handles, onHandle: (card) => openMessage(card.key) };
 }
 
+// What the link to the message says, for the tools that do something to messages. The results
+// of the other tools (a search, say) are lists to look through, not something that was done.
+const ACTED_ON = {
+  move_messages: "Show the message",
+  flag_messages: "Show the message",
+  mark_messages: "Show the message",
+  draft_reply: "Show the message replied to",
+};
+
+/**
+ * A link that opens a message in the viewer. The message may have been moved since (that is
+ * often the very thing the line reports); the backend finds it where it is now.
+ */
+function messageLink(card, text) {
+  return el("button", {
+    type: "button",
+    class: "link-button show-message",
+    text,
+    on: { click: () => openMessage(card.key) },
+  });
+}
+
 function cardList(cards) {
   const list = el("div", { class: "card-list" });
   for (const card of cards) list.append(messageCard(card));
@@ -69,14 +91,21 @@ function renderItem(item) {
       el("span", { class: "tool-summary", text: tool.summary || tool.name || item.text || "" }),
       tool.ok === false ? el("span", { class: "tool-failed", text: " (failed)" }) : null);
     node.append(line);
-    if (cards.length) {
+    const label = Object.hasOwn(ACTED_ON, tool.name) ? ACTED_ON[tool.name] : null;
+    if (label && cards.length === 1) {
+      line.append(" · ", messageLink(cards[0], label));
+    } else if (cards.length) {
       // Search results and the like stay out of the way until asked for.
       node.append(el("details", { class: "tool-cards" },
         el("summary", { text: `${cards.length} message${cards.length === 1 ? "" : "s"}` }),
         cardList(cards)));
     }
   } else {
-    node.append(el("div", { class: "notice-line", text: item.text || "" }));
+    // A notice about a message (one that arrived, and that the policy was applied to).
+    node.append(el("div", { class: "notice-line" },
+      item.text || "",
+      cards.length === 1 ? " · " : null,
+      cards.length === 1 ? messageLink(cards[0], "Show the message") : null));
   }
 
   if (item.change_request) node.append(changeRequestView(item.change_request));
