@@ -71,6 +71,15 @@ impl Setup {
         self.root.join("out")
     }
 
+    /// The socket that the server which was started last was told to listen on.
+    fn socket(&self) -> PathBuf {
+        let parameters = std::fs::read_to_string(self.out().join("sandbox")).unwrap();
+        let socket = parameters
+            .lines()
+            .find_map(|line| line.strip_prefix("SOCKET="));
+        PathBuf::from(socket.expect("the sandbox was given no socket"))
+    }
+
     fn data(&self) -> PathBuf {
         self.root.join("data")
     }
@@ -378,6 +387,7 @@ fn a_server_whose_supervisor_was_ended_too_is_ended_before_the_next_start() {
     let left_behind = setup.server();
     wait_for(|| setup.record().exists().then_some(()));
     assert!(alive(left_behind));
+    let socket_of_the_first = setup.socket();
 
     // What `kill -KILL` of everything called `email-triage` does to the process that is
     // there to end the server: it gets no chance to.
@@ -405,6 +415,12 @@ fn a_server_whose_supervisor_was_ended_too_is_ended_before_the_next_start() {
     assert!(!record.is_empty());
     drop(second);
     wait_until_gone(pid);
+    // The directory of the first server's socket is still there: the process that would
+    // have removed it was ended. (The second one's is gone.) Not left behind by the test.
+    let directory = socket_of_the_first.parent().unwrap();
+    assert!(directory.is_dir());
+    assert!(!setup.socket().parent().unwrap().exists());
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]

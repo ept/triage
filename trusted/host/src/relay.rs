@@ -19,7 +19,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How many connections are passed on at the same time; further ones are closed at once.
@@ -68,19 +68,63 @@ pub fn run_behind(port: u16, socket: &Path, command: &[OsString]) -> Result<i32,
     let (program, arguments) = command.split_first().ok_or("no command was given")?;
     // First the port: if it is taken, no model is read into memory for nothing.
     let listener = listen(port)?;
+    pass_signals_on();
     let mut child = Command::new(program)
         .args(arguments)
         .spawn()
         .map_err(|error| format!("{}: {error}", Path::new(program).display()))?;
+    CHILD.store(child.id() as i32, Ordering::SeqCst);
+    if ASKED_TO_END.load(Ordering::SeqCst) {
+        // The signal came before it was known whom to pass it on to.
+        pass_on(libc::SIGTERM);
+    }
     serve(listener, socket.to_path_buf());
-    let status = child
-        .wait()
-        .map_err(|error| format!("{}: {error}", Path::new(program).display()))?;
+    let status = child.wait();
+    CHILD.store(0, Ordering::SeqCst);
+    let status = status.map_err(|error| format!("{}: {error}", Path::new(program).display()))?;
     // Ended by a signal: reported the way a shell does.
     Ok(status
         .code()
         .or(status.signal().map(|signal| 128 + signal))
         .unwrap_or(1))
+}
+
+/// The command that [`run_behind`] is waiting for, or 0.
+static CHILD: AtomicI32 = AtomicI32::new(0);
+/// A signal to end has come while there was no command to pass it on to.
+static ASKED_TO_END: AtomicBool = AtomicBool::new(false);
+
+/// Has a signal that asks this process to end (SIGTERM, or SIGHUP) passed on to the command
+/// instead. The command then ends, and this process with it, as [`run_behind`] returns.
+///
+/// Without this, ending `triage model-server` left the model's server running, with nothing
+/// listening for it any more: found on a Mac, by ending the one and looking for the other.
+/// An interrupt from the keyboard is not passed on: it goes to the command as well, since
+/// both are in the foreground, and the model's server takes a second one to mean "at once".
+fn pass_signals_on() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `action` is filled in completely before it is used, and the handler does
+        // only what a signal handler may do (see `pass_on`).
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// The signal handler: reads and writes atomic values and calls `kill`, nothing else.
+extern "C" fn pass_on(signal: libc::c_int) {
+    let child = CHILD.load(Ordering::SeqCst);
+    if child > 0 {
+        // SAFETY: `kill` may be called from a signal handler. The number is that of a child
+        // of this process that has not been waited for, so it cannot be another's by now.
+        unsafe { libc::kill(child, signal) };
+    } else {
+        ASKED_TO_END.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Passes one connection on, until the server has said all it has to say.
