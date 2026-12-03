@@ -498,6 +498,75 @@ def test_change_requests_and_the_coding_agent(setup: Setup) -> None:
     assert setup.http.get("/api/coding", params={"after": "x"}).status_code == 400
 
 
+def test_what_was_arranged_for_later_is_listed_carried_out_and_can_be_cancelled(
+    setup: Setup,
+) -> None:
+    assert setup.http.get("/api/arrangements").json() == {"arrangements": []}
+    assert setup.app.carry_out_arrangements() == 0
+    setup.deliver(sender=ALEX, subject="Reminder 77", date=NOW - timedelta(days=3))
+    assert setup.app.sync.sync_all().errors == []
+
+    # The user asks for two things to be done later.
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    setup.scripted.replies += [
+        Call("search_mail", {"query": "reminder"}),
+        [
+            Call("do_later", {"id": "m1", "when": "days_passed", "days": 1, "action": "flag"}),
+            Call("do_later", {"id": "m1", "when": "days_passed", "days": 30, "action": "move",
+                              "destination": "trash"}),
+        ],
+        "Both are arranged.",
+    ]  # fmt: skip
+    setup.chat(conversation, "Flag the reminder a day after it came, and bin it after a month.")
+    listed = setup.http.get("/api/arrangements").json()["arrangements"]
+    assert [(a["text"], a["origin"], a["paused"]) for a in listed] == [
+        ("Flag 1 day after it arrived", "chat", False),
+        ("Move to trash 30 days after it arrived", "chat", False),
+    ]
+    assert listed[0]["subject"] == "Reminder 77"
+    assert listed[0]["message"]["subject"] == "Reminder 77"
+
+    # One is cancelled; it cannot be cancelled twice.
+    cancel = f"/api/arrangements/{listed[1]['id']}/cancel"
+    assert setup.http.post(cancel, json={}).status_code == 200
+    assert setup.http.post(cancel, json={}).status_code == 404
+    assert setup.http.post("/api/arrangements/999/cancel", json={}).status_code == 404
+    assert len(setup.http.get("/api/arrangements").json()["arrangements"]) == 1
+
+    # The other is due: the message arrived three days ago. It is carried out when the mail
+    # has been fetched, without a model.
+    asked = len(setup.scripted.requests)
+    assert setup.app.carry_out_arrangements() == 1
+    assert len(setup.scripted.requests) == asked
+    assert setup.http.get("/api/arrangements").json() == {"arrangements": []}
+    (flagged,) = [
+        m for m in setup.fake.folder("work", "INBOX").messages.values() if "\\Flagged" in m.flags
+    ]
+    assert b"Reminder 77" in flagged.raw
+
+
+def test_what_the_policy_arranged_is_shown_as_paused_while_it_is_not_applied(
+    setup: Setup,
+) -> None:
+    setup.http.put("/api/policy", json={"text": "Flag reminders a day after they arrive.\n"})
+    setup.deliver(sender=ALEX, subject="Reminder 77", date=NOW - timedelta(days=3))
+    assert setup.app.sync.sync_all().errors == []
+    key = setup.app.store.search("reminder")[0].key
+    setup.scripted.replies += [
+        Call("do_later", {"id": "m1", "when": "days_passed", "days": 1, "action": "flag"}),
+        "Arranged.",
+    ]
+    assert setup.app.agent.apply_policy(key) is True
+    (listed,) = setup.http.get("/api/arrangements").json()["arrangements"]
+    assert (listed["origin"], listed["paused"]) == ("policy", True)
+    assert setup.app.carry_out_arrangements() == 0, "the policy is not applied automatically"
+
+    setup.http.put("/api/settings", json={"apply_policy_automatically": True})
+    (listed,) = setup.http.get("/api/arrangements").json()["arrangements"]
+    assert listed["paused"] is False
+    assert setup.app.carry_out_arrangements() == 1
+
+
 def test_notifications_from_the_gateway(setup: Setup) -> None:
     when = datetime(2026, 11, 20, tzinfo=UTC)
     setup.app._handle_event(

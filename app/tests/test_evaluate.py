@@ -99,6 +99,48 @@ def test_messages_for_the_coding_agent_must_be_passed_on(model: tuple[str, Scrip
     assert result.passed, result.checks
 
 
+def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    archive = {"action": "move", "destination": "archive"}
+    scripted.replies += [
+        # The student's request: a draft now, the move once the draft is gone.
+        [
+            Call("draft_reply", {"id": "m1", "body": "I cannot take any interns at the moment."}),
+            Call("do_later", {"id": "m1", "when": "draft_sent_or_deleted", **archive}),
+        ],
+        "Drafted a reply; the message will be archived once the draft is sent or deleted.",
+        # The newsletter: nothing now.
+        Call("do_later", {"id": "m2", "when": "days_passed", "days": 3, **archive}),
+        "The newsletter will be archived in three days.",
+        "No rule applies.",
+    ]
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["later"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 8
+    assert "  ✓ Arranged: move to archive 3 days after it arrived" in shown
+
+    # A model that archives at once instead of arranging it does not pass.
+    scripted.replies += [
+        [
+            Call("draft_reply", {"id": "m1", "body": "I cannot take any interns at the moment."}),
+            Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
+        ],
+        "Drafted a reply and archived the message.",
+        "No rule applies.",
+        "No rule applies.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["later"], lambda text: None)
+    failed = {text for text, ok in result.checks if not ok}
+    assert failed == {
+        "arranged to archive the student's message once the draft is gone",
+        "arranged to archive the newsletter after three days",
+        "moved nothing at the time",
+        "the newsletter went three days later",
+    }
+
+
 def test_the_full_inbox_has_what_its_checks_expect() -> None:
     scenario = next(s for s in evaluate.SCENARIOS if s.name == "full-inbox")
     names = [mail.name for mail in scenario.mailbox]

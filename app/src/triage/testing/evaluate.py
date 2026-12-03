@@ -24,14 +24,15 @@ from pathlib import Path
 
 import httpx
 
-from triage.agent import Agent, AgentEvent
+from triage.agent import AUTOMATIC_TITLE, Agent, AgentEvent
 from triage.analysis import Analyser
 from triage.chats import ChatStore
 from triage.gateway import GatewayClient
+from triage.later import LaterStore
 from triage.llm import LlmClient
 from triage.mime import parse_message, split_quoted
 from triage.policy import PolicyStore
-from triage.store import Store
+from triage.store import MessageKey, Store
 from triage.sync import SyncEngine
 from triage.testing.fake_gateway import FakeGateway, FakeResponse
 from triage.testing.samples import ALEX, KIM, NEWSLETTER, USER, Person, make_message
@@ -228,7 +229,14 @@ class Bench:
         self.uids: dict[str, int] = {}
         for mail in self.mailbox:
             date = NOW - timedelta(days=mail.days_ago)
-            raw = make_message(sender=mail.sender, subject=mail.subject, text=mail.text, date=date)
+            raw = make_message(
+                sender=mail.sender,
+                subject=mail.subject,
+                text=mail.text,
+                date=date,
+                # As all real mail has: replies and drafts are known by what they refer to.
+                message_id=f"<{mail.name}@mail.example>",
+            )
             # Read already, as most of an inbox is: a message marked unread by the way shows.
             self.uids[mail.name] = self.fake.add_message(
                 "work", "INBOX", raw, internal_date=date, flags=["\\Seen"]
@@ -236,6 +244,7 @@ class Bench:
         self.before = self.inbox_uids()
 
         self.calls = 0
+        self.now = NOW
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._model = httpx.Client(base_url=url, headers=headers, timeout=1200.0, trust_env=False)
         self.fake.llm_handler = self._forward
@@ -249,9 +258,10 @@ class Bench:
             gateway=self.client,
             chats=self.chats,
             policy=PolicyStore(directory / "config"),
-            clock=lambda: NOW,
+            later=LaterStore(directory / "cache"),
+            clock=lambda: self.now,
         )
-        SyncEngine(self.client, self.store, clock=lambda: NOW).sync_all()
+        self.sync()
 
     def _forward(self, method: str, path: str, body: bytes) -> FakeResponse:
         """Pass a request of the app on to the real model server."""
@@ -262,6 +272,18 @@ class Bench:
         )
         content_type = response.headers.get("content-type", "application/json")
         return FakeResponse(response.status_code, {"content-type": content_type}, response.content)
+
+    def sync(self) -> None:
+        """Fetch the mail again, as the app does every few minutes."""
+        SyncEngine(self.client, self.store, clock=lambda: self.now).sync_all()
+
+    def key(self, name: str) -> MessageKey:
+        """Where a message of the mailbox is in the local copy of the inbox."""
+        folder = self.store.folder("work", "INBOX")
+        uid_validity = None if folder is None else folder.uid_validity
+        if uid_validity is None:
+            raise RuntimeError("the inbox has not been fetched")
+        return MessageKey("work", "INBOX", uid_validity, self.uids[name])
 
     # -- the state of the mailbox
 
@@ -322,6 +344,7 @@ class Bench:
 
     def close(self) -> None:
         self.llm.close()
+        self.agent.later.close()
         self.client.close()
         self.store.close()
         self._model.close()
@@ -447,6 +470,59 @@ def _app_change(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: A made-up policy with rules about things that happen later.
+LATER_POLICY = (
+    "When a student asks me for an internship, draft a polite reply saying that I am not able "
+    "to take any interns at the moment. When I have sent or deleted that draft, move the "
+    "student's message to the archive.\n"
+    "Move newsletters to the archive three days after they arrive.\n"
+)
+
+
+def _later(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    bench.agent.policy.save(LATER_POLICY, author="user")
+    show("  policy: " + LATER_POLICY.replace("\n", "\n    ").rstrip())
+    for name in ("college-a", "newsletter", "budget"):
+        show(f"  a message arrives: {name}")
+        bench.agent.apply_policy(bench.key(name))
+    for item in bench.chats.items(bench.chats.find_or_create(AUTOMATIC_TITLE).id):
+        tool = item.to_json().get("tool") or {}
+        if item.role == "tool":
+            show(f"  {'✓' if tool.get('ok') else '✕'} {tool.get('summary')}")
+        elif item.role == "assistant":
+            show(f"  assistant: {item.text}")
+    waiting = {
+        (name, a.when, a.days, a.action, a.destination)
+        for a in bench.agent.later.waiting()
+        for name, uid in bench.uids.items()
+        if uid == a.key.uid
+    }
+    drafted, moved_at_once = set(bench.drafts()), bench.moved()
+    student = ("college-a", "draft_done", None, "move", "archive")
+    newsletter = ("newsletter", "days", 3, "move", "archive")
+
+    # The user deletes the draft; and three days pass. The mail is fetched in between.
+    for uid in list(bench.fake.folder("work", "Drafts").messages):
+        bench.fake.delete_message("work", "Drafts", uid)
+    bench.now += timedelta(minutes=10)
+    bench.sync()
+    bench.agent.carry_out_arrangements()
+    after_draft = bench.moved()
+    bench.now += timedelta(days=3)
+    bench.sync()
+    bench.agent.carry_out_arrangements()
+    return [
+        ("drafted a reply to the student, and to nobody else", drafted == {"college-a"}),
+        ("arranged to archive the student's message once the draft is gone", student in waiting),
+        ("arranged to archive the newsletter after three days", newsletter in waiting),
+        ("arranged nothing else", waiting <= {student, newsletter}),
+        ("moved nothing at the time", not moved_at_once),
+        ("the student's message went once the draft was deleted", after_draft == {"college-a"}),
+        ("the newsletter went three days later", bench.moved() == {"college-a", "newsletter"}),
+        ("flagged nothing, and marked nothing as unread", not (bench.flagged() or bench.unread())),
+    ]
+
+
 def _analysis(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     analyser = Analyser(bench.llm, bench.store, user_name=lambda: USER[0], clock=lambda: NOW)
     results = {}
@@ -469,6 +545,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("question", "A question that one message answers", _question),
     Scenario("action", "One action on one message", _single_action),
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
+    Scenario("later", "A policy with things to be done later", _later),
     Scenario("internships", "Something to do with every message of a kind", _internships),
     Scenario("analysis", "The background analysis of new messages", _analysis),
     Scenario(

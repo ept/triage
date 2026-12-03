@@ -48,6 +48,17 @@ def pretend_model(request: Mapping[str, Any]) -> Reply:
         if "<search-results>" in content:
             handles = [part.split("]")[0] for part in content.split("[")[1:4]]
             asked = _asked(messages)
+            if "once i have replied" in asked and handles:
+                # Something for later: it shows up in the Activity view.
+                return Call(
+                    "do_later",
+                    {
+                        "id": handles[0],
+                        "when": "replied",
+                        "action": "move",
+                        "destination": "archive",
+                    },
+                )
             for word, destination in _MOVES.items():
                 if word in asked and handles:
                     return Call("move_messages", {"ids": handles, "destination": destination})

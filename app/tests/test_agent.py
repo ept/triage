@@ -13,6 +13,7 @@ import pytest
 from triage.agent import TOOLS, Agent, AgentEvent, build_context, neutralise
 from triage.chats import ChatStore, encode_key
 from triage.gateway import GatewayClient
+from triage.later import LaterStore
 from triage.llm import LlmClient
 from triage.mime import parse_message
 from triage.policy import PolicyStore
@@ -40,6 +41,8 @@ class Setup:
         self.llm = LlmClient("http://gateway.test", transport=fake.transport())
         self.chats = ChatStore(tmp_path / "cache")
         self.policy = PolicyStore(tmp_path / "config")
+        self.later = LaterStore(tmp_path / "cache")
+        self.now = NOW
         self.mail_changed = 0
         self.time_zone = ""
         self.agent = Agent(
@@ -48,7 +51,8 @@ class Setup:
             gateway=client,
             chats=self.chats,
             policy=self.policy,
-            clock=lambda: NOW,
+            later=self.later,
+            clock=lambda: self.now,
             on_mail_changed=self._changed,
             time_zone=lambda: self.time_zone,
         )
@@ -63,7 +67,7 @@ class Setup:
         return self.fake.add_message("work", folder, raw, internal_date=kwargs["date"])
 
     def sync(self) -> None:
-        snapshot = SyncEngine(self.client, self.store, clock=lambda: NOW).sync_all()
+        snapshot = SyncEngine(self.client, self.store, clock=lambda: self.now).sync_all()
         assert snapshot.errors == []
 
     def say(self, text: str, *replies: Any) -> list[AgentEvent]:
@@ -96,6 +100,7 @@ def setup(
     env.sync()
     yield env
     env.chats.close()
+    env.later.close()
 
 
 def kinds(events: list[AgentEvent]) -> list[str]:
@@ -508,6 +513,7 @@ def test_policy_is_applied_to_a_new_message(setup: Setup) -> None:
         "flag_messages",
         "mark_messages",
         "draft_reply",
+        "do_later",
     }
 
     # What was done is on record, in a conversation of its own.

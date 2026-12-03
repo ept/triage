@@ -61,10 +61,10 @@ browser does not stop a page from navigating elsewhere, and the approval of chan
 happens in the terminal rather than in a window. The wrapper app is meant to meet both, once it
 has passed its self-test on your machine.
 
-Other known gaps: the policy is applied to each new message when it arrives, so rules that depend
-on something happening later ("when I have sent the draft, archive the original") are not carried
-out yet; server-side search only accepts ASCII; text that an email hides from human readers
-is still visible to the model; and a drafted reply quotes the message it answers as plain text,
+Other known gaps: a rule of the policy can wait for a few kinds of later event only (see "Rules
+about what happens later" below), and a request about many messages at once cannot arrange
+anything for later; server-side search only accepts ASCII; text that an email hides from human
+readers is still visible to the model; and a drafted reply quotes the message it answers as plain text,
 also when that message is in HTML (the specification requires drafts to be plain text).
 
 To see the interface without any of the setup below, with made-up mail and a pretend model:
@@ -366,9 +366,42 @@ for it: only the wrapper and the gateway know its key. Quit the wrapper first, o
 model in the "Local model" window, so that two copies of the model are not in memory at once.
 
 It gives the assistant a few tasks (answer a question, move one message, pass a message on
-to the coding agent instead of carrying it out, deal with every request of a kind in a full
-inbox, analyse new messages), prints what the assistant did, and checks the mailbox
-afterwards. Name one or more scenarios after the command to run only those.
+to the coding agent instead of carrying it out, apply a policy with rules about what happens
+later, deal with every request of a kind in a full inbox, analyse new messages), prints what
+the assistant did, and checks the mailbox afterwards. Name one or more scenarios after the
+command to run only those.
+
+Rules about what happens later
+------------------------------
+
+The policy is applied to a message when it arrives. A rule can also say what is to happen
+later, for example: "When somebody asks me about X, draft an answer saying Y. When I have sent
+or deleted the draft, move their message to the archive." The model does not wait for that.
+When it applies such a rule it writes the draft, and *arranges* the rest: what is to be done
+to which message, and what to wait for. From then on no model is involved: each time the app
+has fetched mail (every five minutes), it looks whether the thing has happened, and if so does
+what was arranged.
+
+What can be waited for:
+
+* The draft reply to the message has been sent or deleted, which is to say that your drafts
+  folder no longer holds a reply to it. A draft that you edit is still the draft.
+* You have replied to the message: a reply is in your sent folder, or your mail program has
+  marked the message as answered.
+* A number of days have passed since the message arrived.
+
+What can then be done is to move the message, to flag it or remove its flag, and to mark it as
+read or unread. You can ask for the same in the chat ("archive this once I have replied").
+
+Everything that is waiting is listed at the top of the Activity view, and can be cancelled
+there. What was done appears in the "Automatic actions" conversation and in the activity log,
+where it can be undone like everything else. If you move or delete the message yourself in the
+meantime, nothing more is done to it. What a rule of the policy led to waits while "Apply the
+policy to new mail automatically" is switched off, and something that is waited for and never
+happens is given up after half a year.
+
+Whether your model reads such rules the way you mean them is worth trying: the scenario
+`later` of the evaluation above does that, on made-up mail.
 
 How drafted replies look
 ------------------------

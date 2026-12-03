@@ -465,6 +465,44 @@ def test_activity_and_undo(ui: Session) -> None:
     ui.assert_clean()
 
 
+def test_what_is_still_to_come_is_listed_and_can_be_cancelled(ui: Session) -> None:
+    page = ui.open("#activity")
+    waiting = page.locator("#arranged-list .entry")
+    expect(waiting).to_have_count(2)
+    first = waiting.first
+    expect(first.locator(".entry-summary")).to_have_text(
+        "Move to archive once the draft reply to it has been sent or deleted"
+    )
+    expect(first.locator(".entry-meta")).to_contain_text("from your policy")
+    expect(first.locator(".state")).to_have_count(0)
+    # The message it is about, which opens like any other.
+    first.locator(".message-card").click()
+    expect(page.locator("#viewer")).to_be_visible()
+    page.keyboard.press("Escape")
+    # One whose message has gone still says which it was.
+    expect(waiting.nth(1)).to_contain_text("asked for in a conversation")
+    expect(waiting.nth(1)).to_contain_text("A message that has gone: no longer where it was.")
+
+    first.get_by_role("button", name=re.compile("Cancel")).click()
+    expect(waiting).to_have_count(1)
+    assert ui.backend.seen("POST", "/api/arrangements/3/cancel") == [{}]
+    waiting.first.get_by_role("button", name=re.compile("Cancel")).click()
+    # With nothing waiting, the section is not shown at all.
+    expect(page.locator("#arranged")).to_be_hidden()
+    expect(page.locator("#activity-list .entry")).to_have_count(4)
+    ui.assert_clean()
+
+
+def test_what_the_policy_arranged_says_when_it_is_paused(ui: Session) -> None:
+    ui.backend.arrangements[0]["paused"] = True
+    page = ui.open("#activity")
+    first = page.locator("#arranged-list .entry").first
+    expect(first.locator(".state")).to_have_text("paused")
+    expect(first.locator(".entry-meta")).to_contain_text(
+        "waits while the policy is not applied automatically"
+    )
+
+
 def test_coding_agent_view(ui: Session) -> None:
     page = ui.open("#coding")
     requests = page.locator("#coding-requests .change-request")

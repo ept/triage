@@ -161,6 +161,15 @@ class StubBackend:
              "undoable": False, "undone": False,
              "error": t("the IMAP server refused the command")},
         ]  # fmt: skip
+        # What the assistant has arranged to do later.
+        self.arrangements: list[dict[str, Any]] = [
+            {"id": 3, "time": TIME, "origin": "policy", "paused": False,
+             "text": t("Move to archive once the draft reply to it has been sent or deleted"),
+             "subject": self.cards["m3"]["subject"], "message": self.cards["m3"]},
+            {"id": 4, "time": TIME, "origin": "chat", "paused": False,
+             "text": t("Flag 7 days after it arrived"),
+             "subject": t("A message that has gone"), "message": None},
+        ]  # fmt: skip
         # The messages of each operation that can still be found, and how many cannot.
         self.activity_messages: dict[int, dict[str, Any]] = {
             5: {"messages": [self.cards["m3"]], "missing": 0},
@@ -598,6 +607,15 @@ class _Handler(BaseHTTPRequestHandler):
                     self._error(400, "bad_request", "this cannot be undone")
                     return
                 entry["undone"] = True
+                self._json({})
+            case ("GET", ["api", "arrangements"]):
+                self._json({"arrangements": b.arrangements})
+            case ("POST", ["api", "arrangements", arrangement, "cancel"]):
+                waiting = [a for a in b.arrangements if a["id"] != int(arrangement)]
+                if len(waiting) == len(b.arrangements):
+                    self._error(404, "not_found", "Nothing of the kind is waiting any more.")
+                    return
+                b.arrangements[:] = waiting
                 self._json({})
             case ("GET", ["api", "policy"]):
                 self._json({"text": b.policy_text, "updated": TIME, "proposals": [b.proposal]})

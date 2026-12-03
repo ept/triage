@@ -96,6 +96,8 @@ def test_hostile_text_is_shown_as_text_everywhere(hostile_ui: Session) -> None:
     # --- The other views.
     page.locator("#nav [data-view=activity]").click()
     expect(page.locator("#activity-list .entry").first).to_contain_text("<script>")
+    expect(page.locator("#arranged-list .entry-summary").first).to_contain_text("<script>")
+    expect(page.locator("#arranged-list .entry").nth(1)).to_contain_text("<img src=x")
     expect(page.locator("#activity-list .error-text").first).to_contain_text("<img src=x")
     moved = page.locator("#activity-list .entry", has_text="Moved 3 messages")
     moved.get_by_role("button", name="Show the 3 messages").click()

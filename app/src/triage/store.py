@@ -887,6 +887,28 @@ class Store:
         )
         return None if row is None else _summary(row)
 
+    def referring(
+        self, account: str, message_id: str, role: str, *, limit: int = 20
+    ) -> list[MessageSummary]:
+        """The messages that refer to this Message-ID, in the account's folders of one role.
+
+        In the sent folder those are the replies to the message, in the drafts folder the
+        drafts of replies. The message itself is not among them, wherever it is.
+        """
+        rows = (
+            self._index()
+            .execute(
+                f"SELECT {_SUMMARY_COLUMNS} FROM message_refs r "  # noqa: S608
+                "JOIN messages m ON m.id = r.message JOIN folders f ON f.id = m.folder_id "
+                "WHERE r.ref = ? AND f.account = ? AND f.role = ? "
+                "AND (m.message_id IS NULL OR m.message_id != r.ref) "
+                "ORDER BY m.uid DESC LIMIT ?",
+                (clean_text(message_id), account, role, limit),
+            )
+            .fetchall()
+        )
+        return [_summary(row) for row in rows]
+
     def get_raw(self, key: MessageKey) -> bytes | None:
         """The raw message exactly as the server delivered it."""
         row = (

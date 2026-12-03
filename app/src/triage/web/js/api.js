@@ -150,6 +150,8 @@ export const api = {
   activity: (after = 0) => json("GET", `api/activity${query({ after })}`),
   activityMessages: (seq) => json("GET", `api/activity/${segment(seq)}/messages`),
   undo: (seq) => json("POST", `api/activity/${segment(seq)}/undo`, {}),
+  arrangements: () => json("GET", "api/arrangements"),
+  cancelArrangement: (id) => json("POST", `api/arrangements/${segment(id)}/cancel`, {}),
 
   policy: () => json("GET", "api/policy"),
   savePolicy: (text) => json("PUT", "api/policy", { text }),

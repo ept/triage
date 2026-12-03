@@ -1,4 +1,6 @@
-// The activity view: everything that was changed in the user's mailboxes, with undo.
+// The activity view: everything that was changed in the user's mailboxes, with undo, and
+// above it what is still to come: things that the assistant has arranged to do to a message
+// once something has happened.
 
 import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
@@ -94,7 +96,54 @@ function entryView(entry) {
     messages);
 }
 
+const ORIGINS = {
+  policy: "from your policy",
+  chat: "asked for in a conversation",
+};
+
+function arrangedView(arrangement) {
+  const cancel = el("button", {
+    type: "button",
+    class: "small",
+    text: "Cancel",
+    "aria-label": `Cancel: ${arrangement.text || ""}`,
+    on: {
+      click: async () => {
+        cancel.disabled = true;
+        const ok = await attempt(() => api.cancelArrangement(arrangement.id));
+        if (ok) await loadArrangements();
+        else cancel.disabled = false;
+      },
+    },
+  });
+  const meta = [
+    formatTime(arrangement.time),
+    Object.hasOwn(ORIGINS, arrangement.origin) ? ORIGINS[arrangement.origin] : null,
+    arrangement.paused ? "waits while the policy is not applied automatically" : null,
+  ];
+  return el("li", { class: "entry", dataset: { arrangement: arrangement.id } },
+    el("div", { class: "entry-main" },
+      el("span", { class: "entry-summary", text: arrangement.text || "" }),
+      el("span", { class: "entry-actions" },
+        arrangement.paused ? el("span", { class: "state state-pending", text: "paused" }) : null,
+        cancel)),
+    el("div", { class: "hint entry-meta", text: meta.filter(Boolean).join(" · ") }),
+    arrangement.message
+      ? el("div", { class: "entry-messages card-list" }, messageCard(arrangement.message))
+      : el("p", { class: "hint", text: `${arrangement.subject || "The message"}: no longer where it was.` }));
+}
+
+async function loadArrangements() {
+  await attempt(async () => {
+    const { arrangements } = await api.arrangements();
+    const list = clear(byId("arranged-list"));
+    for (const arrangement of arrangements || []) list.append(arrangedView(arrangement));
+    byId("arranged").hidden = (arrangements || []).length === 0;
+  });
+}
+
 export async function loadActivity() {
+  await loadArrangements();
   await attempt(async () => {
     const { entries } = await api.activity(0);
     const list = clear(byId("activity-list"));

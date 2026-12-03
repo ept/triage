@@ -70,6 +70,15 @@
           <h2 id="activity-heading">Activity</h2>
           <button type="button" id="activity-refresh" class="small">Refresh</button>
         </header>
+        <section id="arranged" aria-labelledby="arranged-heading" hidden>
+          <h3 id="arranged-heading">Still to come</h3>
+          <p class="hint">
+            What the assistant has arranged to do to a message once something has happened. The
+            app looks each time it has fetched mail, and then does it without asking a model.
+          </p>
+          <ul id="arranged-list" class="plain-list activity-list"></ul>
+          <h3>Done so far</h3>
+        </section>
         <p class="hint">Everything that has been changed in your mailboxes through this app.</p>
         <ul id="activity-list" class="plain-list activity-list"></ul>
       </section>

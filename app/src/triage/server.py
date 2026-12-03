@@ -34,6 +34,7 @@ from triage.agent import Agent
 from triage.analysis import Analyser
 from triage.chats import ChatStore, Item, decode_key, encode_key, message_card
 from triage.gateway import GatewayClient, GatewayError, LogEntry, NotFoundError
+from triage.later import LaterStore
 from triage.llm import LlmClient, LlmError, LlmLoadingError
 from triage.mime import split_quoted
 from triage.policy import PolicyError, PolicyStore
@@ -145,6 +146,7 @@ class App:
         self.llm = LlmClient(gateway_url, transport=transport)
         self.store = Store(cache_dir)
         self.chats = ChatStore(cache_dir or self.store.cache_dir)
+        self.later = LaterStore(cache_dir or self.store.cache_dir)
         self.policy = PolicyStore(config_dir)
         self.settings = SettingsStore(config_dir)
         self.sync = SyncEngine(self.gateway, self.store)
@@ -156,6 +158,7 @@ class App:
             gateway=self.gateway,
             chats=self.chats,
             policy=self.policy,
+            later=self.later,
             on_mail_changed=self._sync_wanted.set,
             time_zone=lambda: self.settings.get().time_zone,
         )
@@ -193,6 +196,7 @@ class App:
         self.gateway.close()
         self.llm.close()
         self.chats.close()
+        self.later.close()
         self.store.close()
 
     def _sync_loop(self) -> None:
@@ -203,9 +207,25 @@ class App:
                 return
             try:
                 self.sync.sync_all()
+                # What was arranged for later is judged by the local copy of the mail, so
+                # the moment to look is when that copy is fresh.
+                self.carry_out_arrangements()
             except Exception:
                 logger.exception("sync failed")
                 self._stopping.wait(10)
+
+    def carry_out_arrangements(self) -> int:
+        """Do what was arranged for later and has become due. Returns how much was done."""
+        if not self.later.waiting():
+            return 0
+        # Not across something that the assistant is doing for the user; the next sync will do.
+        if not self._agent_lock.acquire(timeout=60):
+            return 0
+        try:
+            automatic = self.settings.get().apply_policy_automatically
+            return self.agent.carry_out_arrangements(policy_too=automatic)
+        finally:
+            self._agent_lock.release()
 
     def _analysis_loop(self) -> None:
         while not self._stopping.wait(2):
@@ -397,6 +417,8 @@ class App:
             Route("/api/activity", self.activity),
             Route("/api/activity/{seq:int}/messages", self.activity_messages),
             Route("/api/activity/{seq:int}/undo", self.undo, methods=["POST"]),
+            Route("/api/arrangements", self.arrangements),
+            Route("/api/arrangements/{id:int}/cancel", self.cancel_arrangement, methods=["POST"]),
             Route("/api/policy", self.policy_endpoint, methods=["GET", "PUT"]),
             Route("/api/policy/history", self.policy_history),
             Route("/api/policy/history/{version}", self.policy_version),
@@ -701,6 +723,31 @@ class App:
                 found.append(summary)
         cards = [message_card(summary) for summary in found if summary is not None]
         return JSONResponse({"messages": cards, "missing": len(found) - len(cards)})
+
+    def arrangements(self, request: Request) -> Response:
+        """What is waiting to be done to a message once something has happened."""
+        automatic = self.settings.get().apply_policy_automatically
+        waiting = []
+        for arrangement in self.later.waiting():
+            summary = self.store.get_summary(arrangement.key)
+            waiting.append(
+                {
+                    "id": arrangement.id,
+                    "time": arrangement.created.isoformat(),
+                    "text": f"{arrangement.what()} {arrangement.condition()}",
+                    "origin": arrangement.origin,
+                    # What the policy led to waits while the policy is not applied.
+                    "paused": arrangement.origin == "policy" and not automatic,
+                    "subject": arrangement.subject,
+                    "message": None if summary is None else message_card(summary),
+                }
+            )
+        return JSONResponse({"arrangements": waiting})
+
+    def cancel_arrangement(self, request: Request) -> Response:
+        if not self.later.close_one(request.path_params["id"], "cancelled", "cancelled by you"):
+            raise Problem(404, "not_found", "Nothing of the kind is waiting any more.")
+        return JSONResponse({})
 
     def undo(self, request: Request) -> Response:
         seq = request.path_params["seq"]
