@@ -49,10 +49,10 @@ This is an early version. What exists, and how far it has been tested:
 | Gateway                      | Implemented; tested against a real IMAP server (Dovecot)               |
 | App: sync, parsing, search   | Implemented; tested against the real gateway and Dovecot               |
 | App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has only been tried on made-up mail, with a small model (see "Trying a model" below) |
-| Host tool `triage`           | Implemented; its logic is unit-tested and it builds on macOS, but `triage up` has **not yet been run against Docker** |
-| Container images             | **Not yet built with Docker.** The build steps of all three Dockerfiles have been replayed inside the real base images without Docker (except the Rust installation in the coding sandbox image), and the resulting gateway and app start and talk to each other |
-| LLM sandbox profile          | The wrapper starts the model's server in it on macOS, and the app reaches the model. What the profile keeps the server from doing has not been tried on macOS |
-| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Not yet confirmed on macOS: approving a change request in the wrapper's window, copy and paste, that quitting stops the containers, opening a link, the accounts window, the application bundle made by `make-app.sh`, the self-test as a step of that build (`email-triage --check` has been tried on Linux), and the "Local Model ..." window |
+| Host tool `triage`           | Implemented; its logic is unit-tested. On macOS (December 2026) the wrapper app, which starts everything with the same code as `triage up`, runs the three sandboxes in Docker, and `triage down` removes them. `triage up` itself, with a browser, is not among the things that were tried then |
+| Container images             | Built with Docker on macOS, and in use there. Looked at while running (December 2026): the email sandbox runs as an ordinary user with a read-only file system, without capabilities, without published ports and without the Docker socket, on an internal network that it shares with the gateway only; from inside it the gateway is reachable, and the internet and the Mac are not, by number or by name |
+| LLM sandbox profile          | Tried on macOS 27.2 (December 2026) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Not refused then:** looking up a host name, and asking Launch Services to open an address in the browser; the profile refuses both now, and in that form has **not yet been tried on macOS**. **Not achieved:** the profile does not keep the server to the loopback interface (the server's `--host` option does), and since it starts from "everything allowed", system services other than the ones it names may still act for the server |
+| Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Confirmed on macOS 27.2 (December 2026, WebKit 22625.2.8): the self-test passes and its control fails as it should; `make-app.sh` makes an application that is signed, starts from the Finder and passes `--check`; the app shows the model loading and then ready; copy and paste; a link opens in the browser after the wrapper has asked, and the app's window stays where it is; the accounts window; the "Local Model ..." window stops and starts the server; Cmd-R; quitting or closing the window removes the containers and ends the model's server within seconds. Not yet confirmed on macOS: the self-test as a step of `make-app.sh` (it was not due when that was tried), refusing a change request in the wrapper's window, and that the coding agent's answer to an approved one arrives (the window appeared and the request was approved, but the chat, where the user was looking, did not show answers at the time; it does now). A server that was left behind because the wrapper and the process that watches over the server were killed together is ended at the next start; that has been tried on Linux only |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
 | Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
 
@@ -131,8 +131,9 @@ curl -L -C - -o ~/models/gpt-oss-20b-MXFP4.gguf \
     https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-MXFP4.gguf
 ```
 
-(If the download is interrupted, the same command resumes it.) No model has been tried with
-this app yet, so expect to experiment. A smaller alternative is
+(If the download is interrupted, the same command resumes it.) The app has been used on a Mac
+with a model of this size, which answers at about 34 tokens per second there; with other
+models, expect to experiment. A smaller alternative is
 `gemma-4-12b-it-Q6_K.gguf` from `unsloth/gemma-4-12b-it-GGUF` (10 GB).
 
 **With the wrapper app** (see "The wrapper app" below), that is nearly all: tell it which file
@@ -171,9 +172,13 @@ triage init --repo ~/src/triage --llm-port 8012
 ```
 
 The script reads the key from the Keychain (macOS may ask you to allow that) and runs
-`llama-server` in the sandbox. It is ready when it prints that it is listening. The script and
-its sandbox profile have not been tested on macOS yet; if the server fails to start, its output
-says what the sandbox refused.
+`llama-server` in the sandbox. It is ready when it prints that it is listening. The script has
+been tried on macOS (see "Status" for what is known about its sandbox profile). What the
+sandbox has refused the server is in the system's log:
+
+```sh
+/usr/bin/log show --last 15m --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "llama-server"'
+```
 
 If both a model file and a port are set, the wrapper uses a server that already answers on that
 port when it starts (one that you started by hand), and starts its own otherwise.
@@ -235,7 +240,9 @@ The wrapper app
   information out of your mail, which is why you see all of it first. In an ordinary browser
   (`triage up`) links in emails stay dead. Text written by the model never contains links.
 * Before a message goes to the coding agent, a window of the wrapper's own shows its exact text
-  and asks. Closing that window, or quitting, means no.
+  and asks. Closing that window, or quitting, means no. What was decided, and then what the
+  coding agent answers, appears in the app under the request (in the chat, if that is where
+  it was made); everything the agent said is under "App changes".
 * Mail accounts are added, changed and removed in a window of the wrapper's own: "Mail
   Accounts ..." in the application menu (Cmd-,), or the link under the progress while it starts.
   It does what `triage account` does, with the same checks, and a change takes effect at once
@@ -254,9 +261,13 @@ The wrapper app
   again, and takes another model file, which must be in a directory of its own, because the
   server can read all of that directory. If the server ends by itself, the window opens and
   shows what the server printed last, which is also kept in `~/.triage/llm.log`. The server
-  never outlives the wrapper, however the wrapper ends.
+  ends with the wrapper, also when the wrapper is killed: a small second process of the same
+  name watches over it. Only if that process is killed in the same moment (`killall -KILL
+  email-triage` does that) does the server stay, with its memory; the next start of the
+  wrapper ends it, and so does `triage down`.
 * Quitting (closing the main window, or Cmd-Q) stops and removes the containers, and ends the
-  model's server.
+  model's server. If the wrapper is killed instead, the containers keep running until it is
+  started again or `triage down` is run.
 * Cmd-R loads the app's window afresh.
 
 It is part of the trusted base, so build it from the reviewed copy. It needs macOS 14 or later.
@@ -313,8 +324,7 @@ cd ~/src/triage-trusted/trusted/wrapper
 each change to the trusted base that you have reviewed. The application is a different file
 from the `email-triage` command, so the self-test is run for each of them, and the application
 asks again for access to the Keychain. Started this way it has no terminal: what it would print
-is in its windows. This has not been confirmed on a Mac yet; if the application does not
-start, the command still does, and says why.
+is in its windows. If the application does not start, the command still does, and says why.
 
 The self-test shows a page that tries to reach a second server in every way a page has, in a web
 view set up like the one for the app; the control does the same without the restrictions, to
@@ -355,9 +365,10 @@ above), with the key from the Keychain. The server that the wrapper app starts c
 for it: only the wrapper and the gateway know its key. Quit the wrapper first, or stop its
 model in the "Local model" window, so that two copies of the model are not in memory at once.
 
-It gives the assistant a few tasks (answer a question, move one message, deal with every
-request of a kind in a full inbox, analyse new messages), prints what the assistant did, and
-checks the mailbox afterwards. Name one or more scenarios after the command to run only those.
+It gives the assistant a few tasks (answer a question, move one message, pass a message on
+to the coding agent instead of carrying it out, deal with every request of a kind in a full
+inbox, analyse new messages), prints what the assistant did, and checks the mailbox
+afterwards. Name one or more scenarios after the command to run only those.
 
 How drafted replies look
 ------------------------
