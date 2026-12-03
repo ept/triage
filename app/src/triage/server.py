@@ -32,11 +32,12 @@ from starlette.staticfiles import StaticFiles
 from triage import activity
 from triage.agent import Agent
 from triage.analysis import Analyser
+from triage.attachments import AttachmentTexts, kind_of
 from triage.chats import ChatStore, Item, decode_key, encode_key, message_card
 from triage.gateway import GatewayClient, GatewayError, LogEntry, NotFoundError
 from triage.later import LaterStore
 from triage.llm import LlmClient, LlmError, LlmLoadingError
-from triage.mime import split_quoted
+from triage.mime import attachment_content, split_quoted
 from triage.policy import PolicyError, PolicyStore
 from triage.settings import SettingsStore
 from triage.store import MessageKey, MessageSummary, Store
@@ -147,6 +148,7 @@ class App:
         self.store = Store(cache_dir)
         self.chats = ChatStore(cache_dir or self.store.cache_dir)
         self.later = LaterStore(cache_dir or self.store.cache_dir)
+        self.texts = AttachmentTexts(cache_dir or self.store.cache_dir)
         self.policy = PolicyStore(config_dir)
         self.settings = SettingsStore(config_dir)
         self.sync = SyncEngine(self.gateway, self.store)
@@ -159,6 +161,7 @@ class App:
             chats=self.chats,
             policy=self.policy,
             later=self.later,
+            texts=self.texts,
             on_mail_changed=self._sync_wanted.set,
             time_zone=lambda: self.settings.get().time_zone,
         )
@@ -197,6 +200,7 @@ class App:
         self.llm.close()
         self.chats.close()
         self.later.close()
+        self.texts.close()
         self.store.close()
 
     def _sync_loop(self) -> None:
@@ -413,6 +417,7 @@ class App:
             ),
             Route("/api/messages/{key}", self.message),
             Route("/api/messages/{key}/html", self.message_html),
+            Route("/api/messages/{key}/attachments/{number:int}/text", self.attachment_text),
             Route("/api/search", self.search),
             Route("/api/activity", self.activity),
             Route("/api/activity/{seq:int}/messages", self.activity_messages),
@@ -614,15 +619,40 @@ class App:
                 "blocked_remote_content": parsed.blocked_remote_content if parsed else 0,
                 "attachments": [
                     {
+                        # Its place among all the parts that are files, which is how it
+                        # is asked for; pictures shown in the text are left out here.
+                        "number": number,
                         "filename": a.filename or "",
                         "content_type": a.content_type,
                         "size": a.size,
+                        "readable": kind_of(a.content_type, a.filename) is not None,
                     }
-                    for a in message.attachments
+                    for number, a in enumerate(message.attachments, start=1)
                     if not a.inline
                 ],
                 "analysis": dict(result) if result else None,
             }
+        )
+
+    def attachment_text(self, request: Request) -> Response:
+        """What an attachment says, as text. The file itself is never sent to the interface:
+        it is read here, in the sandbox (see `attachments.py`)."""
+        key = self._locate(request)
+        message = self.store.get_message(key)
+        if message is None:
+            raise Problem(404, "not_found", "The message is no longer in this folder.")
+        number = request.path_params["number"]
+        if not 1 <= number <= len(message.attachments):
+            raise Problem(404, "not_found", "The message has no such attachment.")
+        listed = message.attachments[number - 1]
+        raw = self.store.get_raw(key)
+        found = attachment_content(raw, number - 1) if raw is not None else None
+        if found is None or found[0] != listed:
+            raise Problem(404, "not_found", "The attachment could not be found in the message.")
+        extracted = self.texts.read(listed.content_type, listed.filename, found[1])
+        return JSONResponse(
+            {"ok": extracted.ok, "text": extracted.text, "note": extracted.note},
+            headers={"Cache-Control": "no-store"},
         )
 
     def message_html(self, request: Request) -> Response:

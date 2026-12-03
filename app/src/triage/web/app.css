@@ -306,6 +306,12 @@ textarea {
 .analysis-title { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
 .analysis p { margin: 0.2rem 0 0; }
 .attachments { margin: 0.4rem 0; font-size: 0.9rem; }
+.attachment-text { margin: 0.3rem 0 0.6rem; }
+.attachment-text-body {
+  margin: 0.2rem 0 0; padding: 0.5rem 0.7rem; max-height: 24rem; overflow: auto;
+  background: var(--surface-2); border-radius: var(--radius);
+  white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 0.85rem;
+}
 .view-toggle { display: flex; gap: 0.3rem; margin: 0.6rem 0; }
 .view-toggle button[aria-pressed="true"] { background: var(--surface-2); border-color: var(--accent); }
 .message-text { white-space: pre-wrap; overflow-wrap: anywhere; }

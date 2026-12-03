@@ -193,6 +193,36 @@ def test_a_long_job_reports_progress_and_can_be_stopped(ui: Session) -> None:
     ui.assert_clean()
 
 
+def test_what_an_attachment_says_is_shown_as_text(ui: Session) -> None:
+    page = ui.open("#chat/1")
+    page.locator(".item-assistant button.handle", has_text="[m1]").click()
+    files = page.locator("#viewer .attachments li")
+    expect(files).to_have_count(3)
+    # A file that can be read has a button for it; a picture has none.
+    expect(files.nth(0).locator(".attachment-show")).to_have_text("Show text")
+    expect(files.nth(1)).to_contain_text("photo.png")
+    expect(files.nth(1).locator(".attachment-show")).to_have_count(0)
+    assert ui.backend.attachment_reads == []
+
+    files.nth(0).locator(".attachment-show").click()
+    text = files.nth(0).locator(".attachment-text-body")
+    expect(text).to_have_text("[page 1]\nQuarter 3\nRevenue: 1,240\n<b>not bold</b>")
+    expect(text.locator("b")).to_have_count(0)
+    expect(files.nth(0).locator(".attachment-text .hint")).to_have_text("Note: pages 1 to 1 of 2.")
+    expect(files.nth(0).locator(".attachment-show")).to_have_text("Hide text")
+    # It is asked for by the file's number in the message, which is not its place in the list.
+    files.nth(2).locator(".attachment-show").click()
+    expect(files.nth(2).locator(".attachment-text")).to_have_text(
+        "This file could not be read: there is no text in it (it may be a scan, or pictures only)."
+    )
+    assert ui.backend.attachment_reads == [1, 4]
+    # Hiding takes the text away again; the other file's stays.
+    files.nth(0).locator(".attachment-show").click()
+    expect(files.nth(0).locator(".attachment-text")).to_have_count(0)
+    expect(files.nth(0).locator(".attachment-show")).to_have_text("Show text")
+    expect(files.nth(2).locator(".attachment-text")).to_have_count(1)
+
+
 def test_message_viewer(ui: Session) -> None:
     page = ui.open("#chat/1")
     page.locator(".item-assistant button.handle", has_text="[m1]").click()

@@ -142,6 +142,8 @@ export const api = {
     const response = await send("GET", `api/messages/${segment(key)}/html`);
     return response.text();
   },
+  attachmentText: (key, number) =>
+    json("GET", `api/messages/${segment(key)}/attachments/${segment(number)}/text`),
   search: (params) => json("GET", `api/search${query(params)}`),
 
   settings: () => json("GET", "api/settings"),

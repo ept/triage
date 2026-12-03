@@ -19,7 +19,7 @@ from triage.server import KEEP_ALIVE_SECONDS, App
 from triage.store import MessageKey
 from triage.testing.fake_gateway import FakeGateway
 from triage.testing.fake_llm import Call, ScriptedLlm
-from triage.testing.samples import ALEX, KIM, make_message
+from triage.testing.samples import ALEX, KIM, make_message, make_pdf
 
 NOW = datetime.now(UTC)
 
@@ -233,7 +233,13 @@ def test_html_messages_are_served_for_a_sandboxed_frame(setup: Setup) -> None:
     assert message["has_html"] is True
     assert message["blocked_remote_content"] == 1
     assert message["attachments"] == [
-        {"filename": "report.pdf", "content_type": "application/pdf", "size": 5}
+        {
+            "number": 1,
+            "filename": "report.pdf",
+            "content_type": "application/pdf",
+            "size": 5,
+            "readable": True,
+        }
     ]
     assert message["text"]["body"].strip() == "Plain version"
     assert "earlier text" in message["text"]["quoted"]
@@ -763,3 +769,46 @@ def test_policy_is_applied_automatically_only_when_switched_on(setup: Setup) -> 
     assert archived.key.folder == "Archive"
     assert setup.app.apply_policy_to(archived) is False
     assert len(setup.scripted.requests) == asked
+
+
+def test_the_text_of_an_attachment_is_served_and_never_the_file(setup: Setup) -> None:
+    setup.deliver(
+        sender=KIM,
+        subject="Three files",
+        text="Attached.\n",
+        html='<p>Attached. <img src="cid:logo"></p>',
+        attachments=[
+            ("invoice.pdf", "application/pdf", make_pdf(["Total due: 1,240 EUR"])),
+            ("photo.png", "image/png", b"\x89PNG not really"),
+            ("page.html", "text/html", b"<p>Offer</p><script>steal()</script>"),
+        ],
+    )
+    assert setup.app.sync.sync_all().errors == []
+    key = setup.http.get("/api/search", params={"q": "Three files"}).json()["messages"][0]["key"]
+    listed = setup.http.get(f"/api/messages/{key}").json()["attachments"]
+    assert [(a["number"], a["filename"], a["readable"]) for a in listed] == [
+        (1, "invoice.pdf", True),
+        (2, "photo.png", False),
+        (3, "page.html", True),
+    ]
+    response = setup.http.get(f"/api/messages/{key}/attachments/1/text")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"ok": True, "text": "[page 1]\nTotal due: 1,240 EUR", "note": ""}
+    # A picture is not read, and an HTML file comes as its text, without its scripts.
+    assert setup.http.get(f"/api/messages/{key}/attachments/2/text").json() == {
+        "ok": False,
+        "text": "",
+        "note": "files of this kind cannot be read",
+    }
+    page = setup.http.get(f"/api/messages/{key}/attachments/3/text").json()
+    assert page["text"] == "Offer"
+    # What is not there.
+    for number in ("0", "4", "999999999999"):
+        response = setup.http.get(f"/api/messages/{key}/attachments/{number}/text")
+        assert response.status_code == 404, number
+    assert setup.http.get(f"/api/messages/{key}/attachments/x/text").status_code == 404
+    # There is no address under which the file itself can be had.
+    for path in ("", "/raw", "/download", "/content"):
+        response = setup.http.get(f"/api/messages/{key}/attachments/1{path}")
+        assert response.status_code in (404, 405), path

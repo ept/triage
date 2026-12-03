@@ -142,15 +142,51 @@ function analysisView(analysis) {
     facts.length ? el("p", { class: "hint", text: facts.join(" · ") }) : null);
 }
 
-function attachmentsView(attachments) {
+/**
+ * The files of a message. A file itself never comes to this page: what it says is read in
+ * the email sandbox, and arrives here as text, which is shown as text.
+ */
+function attachmentsView(key, attachments) {
   if (!attachments || attachments.length === 0) return null;
   const list = el("ul", { class: "plain-list attachments" });
   for (const attachment of attachments) {
-    list.append(el("li", {},
+    const item = el("li", {},
       el("span", { class: "attachment-name", text: attachment.filename || "(unnamed)" }),
-      el("span", { class: "hint", text: ` ${attachment.content_type || ""} ${formatSize(attachment.size)}` })));
+      el("span", { class: "hint", text: ` ${attachment.content_type || ""} ${formatSize(attachment.size)}` }));
+    if (attachment.readable) item.append(" ", attachmentText(key, attachment, item));
+    list.append(item);
   }
   return list;
+}
+
+/** The button that shows what a file says, below the file's line, and hides it again. */
+function attachmentText(key, attachment, item) {
+  const button = el("button", { type: "button", class: "link-button attachment-show", text: "Show text" });
+  let shown = null;
+  button.addEventListener("click", async () => {
+    if (shown) {
+      shown.remove();
+      shown = null;
+      button.textContent = "Show text";
+      return;
+    }
+    shown = el("div", { class: "attachment-text" }, el("p", { class: "hint", text: "Reading the file ..." }));
+    item.append(shown);
+    button.textContent = "Hide text";
+    const box = shown;
+    let content;
+    try {
+      const read = await api.attachmentText(key, attachment.number);
+      content = read.ok
+        ? [read.note ? el("p", { class: "hint", text: `Note: ${read.note}.` }) : null,
+           el("pre", { class: "attachment-text-body", text: read.text })]
+        : [el("p", { class: "hint", text: `This file could not be read: ${read.note}.` })];
+    } catch (error) {
+      content = [el("p", { class: "hint", text: `This file could not be read: ${error.message}` })];
+    }
+    clear(box).append(...content.filter(Boolean));
+  });
+  return button;
 }
 
 function render(message) {
@@ -185,7 +221,7 @@ function render(message) {
       metaRow("Date", formatTime(message.date)),
       metaRow("Folder", [message.account, message.folder].filter(Boolean).join(" · "))),
     analysisView(message.analysis),
-    attachmentsView(message.attachments),
+    attachmentsView(message.key, message.attachments),
     toggle,
     body,
   ];

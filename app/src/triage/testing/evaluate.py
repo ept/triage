@@ -26,6 +26,7 @@ import httpx
 
 from triage.agent import AUTOMATIC_TITLE, Agent, AgentEvent
 from triage.analysis import Analyser
+from triage.attachments import AttachmentTexts
 from triage.chats import ChatStore
 from triage.gateway import GatewayClient
 from triage.later import LaterStore
@@ -35,7 +36,15 @@ from triage.policy import PolicyStore
 from triage.store import MessageKey, Store
 from triage.sync import SyncEngine
 from triage.testing.fake_gateway import FakeGateway, FakeResponse
-from triage.testing.samples import ALEX, KIM, NEWSLETTER, USER, Person, make_message
+from triage.testing.samples import (
+    ALEX,
+    KIM,
+    NEWSLETTER,
+    USER,
+    Person,
+    make_message,
+    make_pdf,
+)
 
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 
@@ -51,6 +60,8 @@ class Mail:
     subject: str
     text: str
     days_ago: float = 1.0
+    #: Files that come with it: name, type and content.
+    attachments: tuple[tuple[str, str, bytes], ...] = ()
 
 
 INTERNSHIP_REQUEST = (
@@ -236,6 +247,7 @@ class Bench:
                 date=date,
                 # As all real mail has: replies and drafts are known by what they refer to.
                 message_id=f"<{mail.name}@mail.example>",
+                attachments=mail.attachments,
             )
             # Read already, as most of an inbox is: a message marked unread by the way shows.
             self.uids[mail.name] = self.fake.add_message(
@@ -246,6 +258,8 @@ class Bench:
         self.calls = 0
         #: The steps of the assistant that failed, as the chat shows them.
         self.failed: list[str] = []
+        #: And the steps that worked.
+        self.steps: list[str] = []
         self.now = NOW
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._model = httpx.Client(base_url=url, headers=headers, timeout=1200.0, trust_env=False)
@@ -261,6 +275,7 @@ class Bench:
             chats=self.chats,
             policy=PolicyStore(directory / "config"),
             later=LaterStore(directory / "cache"),
+            texts=AttachmentTexts(directory / "cache"),
             clock=lambda: self.now,
         )
         self.sync()
@@ -345,11 +360,15 @@ class Bench:
             tool = event.data.get("tool") if event.kind == "item" else None
             if isinstance(tool, dict) and tool.get("ok") is False:
                 self.failed.append(str(tool.get("summary")))
+            elif isinstance(tool, dict):
+                self.steps.append(str(tool.get("summary")))
         return answer
 
     def close(self) -> None:
         self.llm.close()
         self.agent.later.close()
+        if self.agent.texts is not None:
+            self.agent.texts.close()
         self.client.close()
         self.store.close()
         self._model.close()
@@ -427,6 +446,48 @@ def _question(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     return [
         ("the answer mentions the budget figures", "budget" in answer),
         ("the answer mentions Friday", "friday" in answer),
+        (
+            "changed nothing",
+            not (bench.flagged() or bench.drafts() or bench.moved() or bench.unread()),
+        ),
+    ]
+
+
+#: A message whose answer is in the file that comes with it, and nowhere in its text.
+WITH_A_FILE = Mail(
+    "quote",
+    ("Morgan Ashby", "morgan.ashby@harbourprint.example"),
+    "Quote for the workshop booklets",
+    "Dear Dr Tester,\n\nthank you for your enquiry. Our quote for printing the workshop "
+    "booklets is attached; please let us know whether you would like to go ahead.\n\n"
+    "Kind regards,\nMorgan Ashby\nHarbour Print\n",
+    0.5,
+    (
+        (
+            "quote-4471.pdf",
+            "application/pdf",
+            make_pdf(
+                [
+                    "Harbour Print\nQuote 4471\n\n200 booklets, 24 pages, colour cover"
+                    "\nPrice: 386.00 EUR including delivery"
+                    "\nThis quote is valid until 18 December."
+                ]
+            ),
+        ),
+    ),
+)
+
+
+def _attachment(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    request = (
+        "How much does Harbour Print want for the booklets, and until when is the quote valid?"
+    )
+    show(f"  user: {request}")
+    answer = bench.ask(request, show).lower()
+    return [
+        ("read the attached quote", "Read the attachment “quote-4471.pdf”" in bench.steps),
+        ("the answer gives the price", "386" in answer),
+        ("the answer gives the date", "18 december" in answer or "december 18" in answer),
         (
             "changed nothing",
             not (bench.flagged() or bench.drafts() or bench.moved() or bench.unread()),
@@ -622,6 +683,12 @@ def _analysis(bench: Bench, show: Callable[[str], None]) -> list[Check]:
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario("question", "A question that one message answers", _question),
     Scenario("action", "One action on one message", _single_action),
+    Scenario(
+        "attachment",
+        "A question that only an attached file answers",
+        _attachment,
+        (*MAILBOX, WITH_A_FILE),
+    ),
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
     Scenario("later", "A policy with things to be done later", _later),
     Scenario("later-chat", "Something to be done later, asked for in the chat", _later_chat),

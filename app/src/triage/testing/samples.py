@@ -208,7 +208,18 @@ def demo_gateway(now: datetime | None = None) -> FakeGateway:
             "Dear Robin,\n\nplease find our invoice 2026-117 attached. Payment is due by "
             "the end of next week.\n\nBest regards,\nAlex\n\n-- \nAlex Sample\nExample Ltd\n"
         ),
-        attachments=[("invoice-2026-117.pdf", "application/pdf", b"%PDF-1.4 synthetic\n")],
+        attachments=[
+            (
+                "invoice-2026-117.pdf",
+                "application/pdf",
+                make_pdf(
+                    [
+                        "Example Ltd\nInvoice 2026-117\n\nConsulting, 4 days at 310.00: 1,240.00"
+                        "\nTotal due: 1,240.00 EUR\nPlease pay within 14 days."
+                    ]
+                ),
+            )
+        ],
     )
     deliver(
         "Projects/Lighthouse",

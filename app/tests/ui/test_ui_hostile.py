@@ -76,6 +76,13 @@ def test_hostile_text_is_shown_as_text_everywhere(hostile_ui: Session) -> None:
     expect(viewer.locator(".meta")).to_contain_text("<script>")
     expect(viewer.locator(".analysis")).to_contain_text("<img src=x")
     expect(viewer.locator(".attachments")).to_contain_text("figures.pdf <img src=x")
+    # What a file says, and why another could not be read: text, both.
+    viewer.locator(".attachment-show").first.click()
+    expect(viewer.locator(".attachment-text-body")).to_contain_text("<b>not bold</b> <img src=x")
+    expect(viewer.locator(".attachment-text .hint").first).to_contain_text("<script>")
+    viewer.locator(".attachment-show").last.click()
+    expect(viewer.locator(".attachment-text").last).to_contain_text("<img src=x")
+    expect(viewer.locator(".attachment-text b, .attachment-text img")).to_have_count(0)
     expect(viewer.locator(".message-body")).to_contain_text(
         "[click me](javascript:window.__pwned=1)"
     )

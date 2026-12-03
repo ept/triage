@@ -181,6 +181,37 @@ def test_the_policy_applied_to_the_inbox(model: tuple[str, ScriptedLlm]) -> None
     assert len(failed) == 2
 
 
+def test_a_question_that_only_an_attached_file_answers(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    scripted.replies += [
+        Call("search_mail", {"query": "Harbour Print"}),
+        Call("read_message", {"id": "m1"}),
+        Call("read_attachment", {"id": "m1", "number": 1}),
+        "They want 386.00 EUR, and the quote is valid until 18 December.",
+    ]
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["attachment"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert "  ✓ Read the attachment “quote-4471.pdf”" in shown
+    # The file was really read: its text is what the model was given.
+    given = [m["content"] for m in scripted.requests[-1]["messages"] if m["role"] == "tool"]
+    assert "Price: 386.00 EUR including delivery" in given[-1]
+
+    # A model that answers from the message alone does not pass.
+    scripted.replies += [
+        Call("search_mail", {"query": "Harbour Print"}),
+        Call("read_message", {"id": "m1"}),
+        "The quote is attached to the message; I cannot see the price.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["attachment"], lambda text: None)
+    assert [text for text, ok in result.checks if not ok] == [
+        "read the attached quote",
+        "the answer gives the price",
+        "the answer gives the date",
+    ]
+
+
 def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -> None:
     url, scripted = model
     archive = {"action": "move", "destination": "archive"}

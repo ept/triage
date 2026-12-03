@@ -87,6 +87,8 @@ class StubBackend:
     #: the real backend does. Most tests are quicker without.
     coding_waits: bool = False
     requests: list[tuple[str, str, Any]] = field(default_factory=list)
+    #: The numbers of the attachments whose text was asked for.
+    attachment_reads: list[int] = field(default_factory=list)
     failures: dict[tuple[str, str], Failure] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -297,10 +299,26 @@ class StubBackend:
             "attachments": (
                 [
                     {
+                        "number": 1,
                         "filename": self.t("figures.pdf"),
                         "content_type": "application/pdf",
                         "size": 48_213,
-                    }
+                        "readable": True,
+                    },
+                    {
+                        "number": 3,
+                        "filename": self.t("photo.png"),
+                        "content_type": "image/png",
+                        "size": 1_204,
+                        "readable": False,
+                    },
+                    {
+                        "number": 4,
+                        "filename": self.t("scan.pdf"),
+                        "content_type": "application/pdf",
+                        "size": 90_112,
+                        "readable": True,
+                    },
                 ]
                 if has_html
                 else []
@@ -589,6 +607,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._stream(b.reply_events(b.conversations[int(cid)], str(body["text"])))
             case ("GET", ["api", "messages", key]):
                 self._json(b.messages[key])
+            case ("GET", ["api", "messages", key, "attachments", number, "text"]):
+                if key not in b.messages:
+                    raise KeyError(key)
+                b.attachment_reads.append(int(number))
+                if number == "1":
+                    text = b.t("[page 1]\nQuarter 3\nRevenue: 1,240\n<b>not bold</b>")
+                    self._json({"ok": True, "text": text, "note": b.t("pages 1 to 1 of 2")})
+                else:
+                    note = b.t("there is no text in it (it may be a scan, or pictures only)")
+                    self._json({"ok": False, "text": "", "note": note})
             case ("GET", ["api", "messages", key, "html"]):
                 if not b.messages[key]["has_html"]:
                     raise KeyError(key)

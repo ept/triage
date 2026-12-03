@@ -54,7 +54,8 @@ This is an early version. What exists, and how far it has been tested:
 | LLM sandbox profile          | Tried on macOS 27.2 (December 2026, two rounds) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), looking up a host name, asking Launch Services to open an address (no browser tab appeared), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Since then** the profile has changed in two ways. It refuses the lookup of every system service except the one that compiles programs for the GPU, and a few more things; the server ran like that in a test, for a few minutes. And it allows no network at all: the tests had shown that a program in the sandbox could listen on the server's port on all interfaces (a rule for listening names a port, not an address), so the server now listens on a Unix socket, and a relay outside the sandbox listens on the port, on 127.0.0.1 only, and passes connections on. A sandbox without network and with a socket was tried on macOS with the real server, at full speed. The profile as it is now, with both changes, and the relay have **not yet been tried on macOS**; on Linux the relay has been tried with a real `llama-server` on a socket. **Not achieved:** for kinds of operation that the profile does not name (devices, shared memory and the like) it still starts from "everything allowed". The system's log does not record everything the sandbox refuses |
 | Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Confirmed on macOS 27.2 (December 2026, WebKit 22625.2.8): the self-test passes and its control fails as it should; `make-app.sh` makes an application that is signed, starts from the Finder and passes `--check`; the app shows the model loading and then ready; copy and paste; a link opens in the browser after the wrapper has asked, and the app's window stays where it is; the accounts window; the "Local Model ..." window stops and starts the server; Cmd-R; quitting or closing the window removes the containers and ends the model's server within seconds. Confirmed there in a second round (macOS 27.2.1): the self-test runs as a step of `make-app.sh` and passes; a change request appears in a window of the wrapper with its exact text, and shows in the chat as rejected when the window is closed, or as approved, with the coding agent's answer below it; when the wrapper is killed, the model's server ends within a second; when the process that watches over the server is killed with it, the server stays, and is ended by `triage down` or at the next start. In both cases the containers stay; `triage down` removes them, and the application starts again with them there |
 | OAuth login (Gmail, Microsoft 365) | Gateway side implemented, untested against real providers; no consent flow in the host tool yet |
-| Scripts written by the local LLM, text from attachments, automatic dependency updates | Not started |
+| Attachments                  | What a file says can be read, by the assistant and by you, as text (see "Attachments" below). Tested with made-up files and a scripted model, and with a small real model on a made-up PDF; not yet with files from real mail. Opening or saving a file is not built |
+| Scripts written by the local LLM, automatic dependency updates | Not started |
 
 With `triage up` and a normal browser, two of the specification's requirements are not met: a
 browser does not stop a page from navigating elsewhere, and the approval of change requests
@@ -63,8 +64,10 @@ has passed its self-test on your machine.
 
 Other known gaps: a rule of the policy can wait for a few kinds of later event only (see "Rules
 about what happens later" below), and a request about many messages at once cannot arrange
-anything for later; server-side search only accepts ASCII; text that an email hides from human
-readers is still visible to the model; and a drafted reply quotes the message it answers as plain text,
+anything for later; server-side search only accepts ASCII; text that an email or an attached
+file hides from human readers is still visible to the model; the text of attachments is not
+searched, and the background analysis and requests about many messages at once do not look
+into attachments; and a drafted reply quotes the message it answers as plain text,
 also when that message is in HTML (the specification requires drafts to be plain text).
 
 To see the interface without any of the setup below, with made-up mail and a pretend model:
@@ -372,7 +375,8 @@ above), with the key from the Keychain. The server that the wrapper app starts c
 for it: only the wrapper and the gateway know its key. Quit the wrapper first, or stop its
 model in the "Local model" window, so that two copies of the model are not in memory at once.
 
-It gives the assistant a few tasks (answer a question, move one message, pass a message on
+It gives the assistant a few tasks (answer a question, answer one from an attached PDF, move
+one message, pass a message on
 to the coding agent instead of carrying it out, apply a policy with rules about what happens
 later, arrange something for later that is asked for in the chat, apply the policy to the mail
 that is already in the inbox, deal with every request of a kind in a full inbox, analyse new
@@ -418,6 +422,37 @@ scenario `policy-inbox` of the evaluation tries this with your model.
 Whether your model reads such rules the way you mean them is worth trying: the scenarios
 `later` (rules of a policy) and `later-chat` (a request in the chat) of the evaluation above
 do that, on made-up mail.
+
+Attachments
+-----------
+
+The files that come with a message are listed in the viewer. For those that hold text, "Show
+text" shows what the file says, and the assistant can read the same text when a question or a
+rule of your policy depends on it ("how much is the invoice for?").
+
+The formats: PDF, Word, Excel and PowerPoint files (docx, xlsx, pptx), OpenDocument files, plain
+text of all kinds, HTML, and attached messages. Pictures are not read, so a scanned letter is
+a file without text; the older Office formats (doc, xls, ppt) and archives are not read either.
+
+A file is from a stranger, like the message, and is handled accordingly:
+
+* It never leaves the email sandbox. The interface is not sent the file, only the text that
+  was found in it, and shows that as text. There is no way yet to open a file in another
+  program or to save it; that needs a way out of the sandbox, which is a change to the trusted
+  base and has not been designed.
+* Each file is read in a process of its own that limits its own time (30 seconds), memory and
+  output before it has seen the file. A file made to hang or exhaust a parser costs that
+  process; you are told that the file could not be read.
+* Nothing in a file is run or fetched: no macros, no scripts, no remote content.
+* What a file says is given to the model marked as quoted material, like the text of a
+  message. A file can still try to talk the model into something, as a message can; the model
+  can do no more with it than with a message (see the specification's threat model).
+* Text that a document hides from its readers (white on white, or behind a picture) is text
+  to the model all the same. Only what a Word document marks as hidden is skipped.
+
+Long files are read up to a limit (300 pages of a PDF, 5,000 rows of a spreadsheet, 400,000
+characters), and the assistant takes a long text in pieces. Whether your model looks into an
+attachment when it should is what the scenario `attachment` of the evaluation tries.
 
 How drafted replies look
 ------------------------
