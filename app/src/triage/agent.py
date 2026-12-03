@@ -166,9 +166,16 @@ _IDS = {
 TOOLS: list[dict[str, Any]] = [
     _function(
         "search_mail",
-        "Search the user's mail. Returns a list of messages with their ids.",
+        "Search the user's mail. Returns a list of messages with their ids: with words to "
+        "look for, the messages that match them best come first; without, the newest.",
         {
             "query": {"type": "string", "description": "Words to look for; may be empty"},
+            "newest_first": {
+                "type": "boolean",
+                "description": "true to get the newest of the messages that match first, "
+                "instead of the best matches. Set it when the newest, latest or most recent "
+                "message of some kind is wanted.",
+            },
             "folder": {"type": "string", "description": "Only this folder, e.g. INBOX"},
             "from": {"type": "string", "description": "Part of the sender's name or address"},
             "days": {"type": "integer", "description": "Only messages from the last N days"},
@@ -1261,7 +1268,9 @@ class _Context:
             "unread": True if arguments.get("unread_only") is True else None,
             "flagged": True if arguments.get("flagged_only") is True else None,
             "sender": sender if isinstance(sender, str) and sender else None,
-            "order": "relevance" if query.strip() else "date",
+            "order": "date"
+            if not query.strip() or arguments.get("newest_first") is True
+            else "relevance",
         }
 
     def tool_search_mail(self, arguments: dict[str, Any]) -> Outcome:
@@ -1292,9 +1301,18 @@ class _Context:
             + "\n</search-results>"
         )
         if more:
+            # A model that wanted the newest newsletter asked for one result, and took the
+            # best match for "newsletter" to be it.
+            shown = (
+                "These are the newest."
+                if options["order"] == "date"
+                else "These are the best matches, which need not be the newest: search with "
+                "newest_first for those."
+            )
             content += (
-                "\nMore messages match than are shown here. Searching again returns the same "
-                "ones: narrow the search, or use process_messages to go through all of them."
+                f"\nMore messages match than are shown here. {shown} Searching again in the "
+                "same way returns the same ones: narrow the search, or use process_messages "
+                "to go through all of them."
             )
         what = f"“{_one_line(query, 60)}”" if query.strip() else "recent mail"
         return Outcome(

@@ -198,6 +198,16 @@ def test_a_question_that_only_an_attached_file_answers(model: tuple[str, Scripte
     given = [m["content"] for m in scripted.requests[-1]["messages"] if m["role"] == "tool"]
     assert "Price: 386.00 EUR including delivery" in given[-1]
 
+    # A real model wrote the date with a narrow no-break space, in bold. That is the answer.
+    scripted.replies += [
+        Call("search_mail", {"query": "Harbour Print"}),
+        Call("read_message", {"id": "m1"}),
+        Call("read_attachment", {"id": "m1", "number": 1}),
+        "The quote is **386.00\u00a0EUR**, valid **until 18\u202fDecember\u202f2026**.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["attachment"], lambda text: None)
+    assert result.passed, result.checks
+
     # A model that answers from the message alone does not pass.
     scripted.replies += [
         Call("search_mail", {"query": "Harbour Print"}),

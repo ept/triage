@@ -466,6 +466,49 @@ def test_search_filters(setup: Setup) -> None:
     assert "work: INBOX (inbox) — 3 messages, 3 unread" in results[3]
 
 
+def test_a_search_can_ask_for_the_newest_matches_first(setup: Setup) -> None:
+    # A real model that was asked about "the newest newsletter" searched for one result, and
+    # took the best match to be the newest. The older message here matches better: the
+    # word is in its subject and from its sender, not only in its text.
+    now = datetime.now(UTC)
+    setup.deliver(
+        sender=("Department Newsletter", "newsletter@example.org"),
+        subject="Newsletter: seminar on Thursday",
+        text="The newsletter of the department.\n",
+        date=now - timedelta(days=3),
+    )
+    setup.deliver(
+        sender=("Garden Weekly", "news@gardenweekly.example"),
+        subject="Ten bulbs to plant",
+        text="You receive this newsletter because you subscribed.\n",
+        date=now - timedelta(days=1),
+    )
+    setup.sync()
+    setup.say(
+        "Which is the newest newsletter?",
+        Call("search_mail", {"query": "newsletter", "limit": 1}),
+        Call("search_mail", {"query": "newsletter", "limit": 1, "newest_first": True}),
+        Call("search_mail", {"query": "newsletter", "newest_first": True}),
+        Call("search_mail", {"limit": 1}),
+        "The one about bulbs.",
+    )
+    results = [m["content"] for m in setup.scripted.last_messages() if m["role"] == "tool"]
+    assert "seminar on Thursday" in results[0]
+    assert "Ten bulbs" not in results[0]
+    assert "These are the best matches, which need not be the newest" in results[0]
+    assert "search with newest_first" in results[0]
+    assert "Ten bulbs" in results[1]
+    assert "seminar on Thursday" not in results[1]
+    assert "More messages match than are shown here. These are the newest." in results[1]
+    assert results[2].index("Ten bulbs") < results[2].index("seminar on Thursday")
+    assert "More messages match" not in results[2]
+    # Without words to look for, the newest come first anyway.
+    assert "Ten bulbs" in results[3]
+    assert "These are the newest." in results[3]
+    (tool,) = [t for t in TOOLS if t["function"]["name"] == "search_mail"]
+    assert "newest_first" in tool["function"]["parameters"]["properties"]
+
+
 def test_context_keeps_recent_turns_and_shortens_old_ones(setup: Setup) -> None:
     for number in range(4):
         setup.say(

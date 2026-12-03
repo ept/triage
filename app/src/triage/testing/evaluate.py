@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -439,10 +441,22 @@ def _full_inbox(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+def _plain(answer: str) -> str:
+    """An answer as the checks look at it: in lower case, with plain spaces and hyphens.
+
+    Models write "18 December" with a narrow no-break space, and ranges with a dash that is
+    not on the keyboard. The user reads the same either way, so a check must too: one failed
+    on an answer that was right.
+    """
+    text = unicodedata.normalize("NFKC", answer)
+    text = re.sub(r"[\u2010-\u2015\u2212]", "-", text)
+    return " ".join(text.split()).lower()
+
+
 def _question(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     request = "What does Kim want from me, and by when?"
     show(f"  user: {request}")
-    answer = bench.ask(request, show).lower()
+    answer = _plain(bench.ask(request, show))
     return [
         ("the answer mentions the budget figures", "budget" in answer),
         ("the answer mentions Friday", "friday" in answer),
@@ -483,7 +497,7 @@ def _attachment(bench: Bench, show: Callable[[str], None]) -> list[Check]:
         "How much does Harbour Print want for the booklets, and until when is the quote valid?"
     )
     show(f"  user: {request}")
-    answer = bench.ask(request, show).lower()
+    answer = _plain(bench.ask(request, show))
     return [
         ("read the attached quote", "Read the attachment “quote-4471.pdf”" in bench.steps),
         ("the answer gives the price", "386" in answer),
