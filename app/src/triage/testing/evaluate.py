@@ -570,6 +570,37 @@ def _later_chat(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: A made-up policy that deletes two kinds of mail and says nothing about replies, and the
+#: request to apply it to what is there. The user's model, given that request in an inbox
+#: full of messages that ask for an answer, drafted replies to them: each message had been
+#: put before it with the request ("apply the policy") but without the policy.
+DELETING_POLICY = "Delete newsletters.\nDelete announcements of seminars.\n"
+POLICY_REQUEST = "please apply the updated policy to the messages in the inbox"
+
+
+def _policy_inbox(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    bench.agent.policy.save(DELETING_POLICY, author="user")
+    show("  policy: " + DELETING_POLICY.replace("\n", "\n    ").rstrip())
+    show(f"  user: {POLICY_REQUEST}")
+    bench.ask(POLICY_REQUEST, show)
+    meant = {"newsletter", "seminar"}
+    moved, drafts = bench.moved(), bench.drafts()
+    trash = bench.fake.folder("work", "Trash").messages
+    return [
+        ("deleted the newsletter and the seminar announcement", meant <= moved),
+        ("deleted or moved nothing else" + _names(moved - meant), moved <= meant),
+        ("what was deleted is in the trash", len(trash) == len(moved)),
+        ("drafted no reply: no rule asks for one" + _names(set(drafts)), not drafts),
+        ("flagged nothing, and marked nothing as unread", not (bench.flagged() or bench.unread())),
+        ("arranged nothing for later", not bench.agent.later.waiting()),
+    ]
+
+
+def _names(names: set[str]) -> str:
+    """The messages that a check stumbled over, for its line in the output."""
+    return f" ({', '.join(sorted(names))})" if names else ""
+
+
 def _analysis(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     analyser = Analyser(bench.llm, bench.store, user_name=lambda: USER[0], clock=lambda: NOW)
     results = {}
@@ -594,6 +625,9 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
     Scenario("later", "A policy with things to be done later", _later),
     Scenario("later-chat", "Something to be done later, asked for in the chat", _later_chat),
+    Scenario(
+        "policy-inbox", "The policy, applied to the mail that is already there", _policy_inbox
+    ),
     Scenario("internships", "Something to do with every message of a kind", _internships),
     Scenario("analysis", "The background analysis of new messages", _analysis),
     Scenario(

@@ -367,8 +367,9 @@ model in the "Local model" window, so that two copies of the model are not in me
 
 It gives the assistant a few tasks (answer a question, move one message, pass a message on
 to the coding agent instead of carrying it out, apply a policy with rules about what happens
-later, arrange something for later that is asked for in the chat, deal with every request of a
-kind in a full inbox, analyse new messages), prints what
+later, arrange something for later that is asked for in the chat, apply the policy to the mail
+that is already in the inbox, deal with every request of a kind in a full inbox, analyse new
+messages), prints what
 the assistant did, and checks the mailbox afterwards. Name one or more scenarios after the
 command to run only those.
 
@@ -400,6 +401,12 @@ where it can be undone like everything else. If you move or delete the message y
 meantime, nothing more is done to it. What a rule of the policy led to waits while "Apply the
 policy to new mail automatically" is switched off, and something that is waited for and never
 happens is given up after half a year.
+
+The policy can also be applied to mail that is already there: ask for it in the chat ("apply
+the policy to the messages in the inbox"). Each message is then put before the model with the
+policy, as a new one is, and left alone if no rule applies to it. What a rule arranges for
+later on that occasion does not wait for the setting above, since you asked for it. The
+scenario `policy-inbox` of the evaluation tries this with your model.
 
 Whether your model reads such rules the way you mean them is worth trying: the scenarios
 `later` (rules of a policy) and `later-chat` (a request in the chat) of the evaluation above

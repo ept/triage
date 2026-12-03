@@ -394,6 +394,168 @@ def test_what_does_not_fit_into_one_call_is_handed_back(
     assert "2 still to do" in total(events)
 
 
+POLICY = "Delete the minutes of meetings.\nDelete advertisements.\n"
+POLICY_REQUEST = "please apply the updated policy to the messages in the inbox"
+POLICY_ROUTE = {
+    "about": "mail",
+    "policy": True,
+    "each": False,
+    "which": "",
+    "actions": [],
+    "folder": "INBOX",
+    "days": 0,
+}
+
+
+def by_policy(messages: list[dict[str, Any]]) -> Reply:
+    """A model that does to a message what POLICY says, if it has been shown the policy."""
+    shown = messages[1]["content"]
+    handle = re.search(r"\[(m\d+)\]", shown).group(1)  # type: ignore[union-attr]
+    if messages[-1]["role"] == "tool":
+        return "Deleted: the policy says to delete minutes."
+    if "Delete the minutes of meetings." not in messages[0]["content"]:
+        # Without the policy there is nothing to go by; a real model then answered the mail.
+        return Call("draft_reply", {"id": handle, "body": "Thank you for your message. Robin"})
+    if "Minutes" in shown:
+        return Call("move_messages", {"ids": [handle], "destination": "trash"})
+    return "Skipped"
+
+
+def test_applying_the_policy_puts_each_message_before_the_model_with_the_policy(
+    setup: Setup,
+) -> None:
+    # The policy has rules for deleting, and none for replying. The user's request does not
+    # say what the rules are, so it is not what the model is given to work from.
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "The minutes are in the trash.")
+    model.one = by_policy  # type: ignore[method-assign]
+    setup.scripted.route = POLICY_ROUTE
+    events = setup.say(POLICY_REQUEST)
+
+    assert len(setup.fake.folder("work", "Drafts").messages) == 0, "no rule asks for a reply"
+    assert len(setup.fake.folder("work", "Trash").messages) == 5
+    assert sorted(m.subject for m in setup.store.search("", folder="INBOX", limit=50)) == [
+        "Internship request",
+        "Placement",
+        "Summer internship",
+    ]
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+
+    call = model.seen["main"][0]["messages"][-2]["tool_calls"][0]["function"]
+    assert json.loads(call["arguments"]) == {"apply_policy": True, "folder": "INBOX"}
+    assert model.seen["screen"] == [], "which messages a rule applies to is for the policy to say"
+    firsts = [r for r in model.seen["one"] if len(r["messages"]) == 2]
+    assert len(firsts) == 8
+    for request in firsts:
+        system = request["messages"][0]["content"]
+        assert (
+            "<policy>\nDelete the minutes of meetings.\nDelete advertisements.\n</policy>" in system
+        )
+        assert "Write a reply only if a rule of the policy says" in system
+        assert POLICY_REQUEST not in system
+        assert sorted(t["function"]["name"] for t in request["tools"]) == [
+            "do_later",
+            "draft_reply",
+            "flag_messages",
+            "mark_messages",
+            "move_messages",
+        ]
+    report = model.seen["main"][0]["messages"][-1]["content"]
+    assert "left 3 alone because no rule of the policy applies to them." in report
+
+
+def test_the_model_can_ask_for_the_policy_to_be_applied_itself(setup: Setup) -> None:
+    # The step that sorts requests did not recognise this one; the model did.
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, Call("process_messages", {"apply_policy": True, "folder": "INBOX"}))
+    model.one = by_policy  # type: ignore[method-assign]
+    events = setup.say(POLICY_REQUEST)
+    assert len(setup.fake.folder("work", "Drafts").messages) == 0
+    assert len(setup.fake.folder("work", "Trash").messages) == 5
+    assert total(events).startswith("Applied the policy: went through 8 messages")
+    main = model.seen["main"][0]
+    assert "call process_messages with apply_policy set to true" in main["messages"][0]["content"]
+    (tool,) = [t for t in main["tools"] if t["function"]["name"] == "process_messages"]
+    assert "apply_policy" in tool["function"]["parameters"]["properties"]
+    assert tool["function"]["parameters"]["required"] == []
+
+
+def test_an_instruction_does_not_come_with_the_policy(setup: Setup) -> None:
+    # A job with an instruction is about the instruction: the rules of the policy are not
+    # carried out along the way. The model is told that it has not seen them.
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup)
+    setup.say(REQUEST)
+    assert len(setup.fake.folder("work", "Trash").messages) == 0
+    for request in model.seen["one"]:
+        system = request["messages"][0]["content"]
+        assert "Delete the minutes" not in system
+        assert "You have not been shown the user's policy." in system
+        assert "Write a reply only if a reply is asked for." in system
+
+
+def test_without_a_policy_there_is_nothing_to_apply(setup: Setup) -> None:
+    model = Model(setup, "You have not written a policy yet.")
+    setup.scripted.route = POLICY_ROUTE
+    events = setup.say(POLICY_REQUEST)
+    assert model.seen["one"] == []
+    assert setup.fake.log_entries == [], "the mailbox was not touched"
+    assert [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")] == [
+        {
+            "name": "process_messages",
+            "summary": "process_messages: the user has not written a policy yet, "
+            "so no rule applies",
+            "ok": False,
+        }
+    ]
+    # Neither an instruction nor the policy: the model is told what is missing.
+    setup.scripted.route = {"each": False}
+    events = setup.say("And again.", Call("process_messages", {"folder": "INBOX"}), "Sorry.")
+    assert "or set apply_policy" in total(events)
+
+
+def test_a_rule_about_later_is_arranged_when_the_policy_is_applied(setup: Setup) -> None:
+    setup.policy.save("Move the minutes of meetings to the archive after 3 days.\n", author="user")
+    model = Model(setup, "Arranged.")
+
+    def later_rule(messages: list[dict[str, Any]]) -> Reply:
+        shown = messages[1]["content"]
+        handle = re.search(r"\[(m\d+)\]", shown).group(1)  # type: ignore[union-attr]
+        if messages[-1]["role"] == "tool":
+            return "Arranged, as the rule about minutes says."
+        if "Minutes" not in shown:
+            return "No rule applies."
+        archive = {"action": "move", "destination": "archive"}
+        return Call("do_later", {"id": handle, "when": "days_passed", "days": 3, **archive})
+
+    model.one = later_rule  # type: ignore[method-assign]
+    setup.scripted.route = POLICY_ROUTE
+    events = setup.say(POLICY_REQUEST)
+    waiting = setup.later.waiting()
+    assert len(waiting) == 5
+    # The user asked for it in the chat: it does not wait for the setting that applies the
+    # policy to new mail.
+    assert {a.origin for a in waiting} == {"chat"}
+    assert len(setup.fake.folder("work", "INBOX").messages) == 8, "nothing was moved now"
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+    report = model.seen["main"][0]["messages"][-1]["content"]
+    assert "No rule applies" not in report, "a message that fits no rule is not reported on"
+
+
+def test_what_is_left_over_is_handed_back_with_the_policy(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent_module, "BATCH_MAX", 2)
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "Two done.")
+    model.one = by_policy  # type: ignore[method-assign]
+    setup.scripted.route = POLICY_ROUTE
+    setup.say(POLICY_REQUEST)
+    report = model.seen["main"][0]["messages"][-1]["content"]
+    assert "6 messages have not been looked at yet." in report
+    assert "call process_messages again with apply_policy set to true and these ids: " in report
+
+
 def test_the_user_can_stop_a_long_job(setup: Setup) -> None:
     model = Model(setup)
     one = model.one

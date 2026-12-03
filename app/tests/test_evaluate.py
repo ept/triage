@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import pytest
 
 from triage.testing import evaluate
-from triage.testing.fake_llm import Call, ScriptedLlm
+from triage.testing.fake_llm import Call, Reply, ScriptedLlm
 
 
 @pytest.fixture
@@ -135,6 +137,48 @@ def test_something_for_later_asked_for_in_the_chat(model: tuple[str, ScriptedLlm
     ]
     (result,) = evaluate.run(url, "key-for-tests", ["later-chat"], lambda text: None)
     assert not result.passed
+
+
+def test_the_policy_applied_to_the_inbox(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    scripted.route = {"about": "mail", "policy": True, "each": False, "which": "", "folder": ""}
+
+    def handle(request: dict[str, Any]) -> str:
+        return re.search(r"\[(m\d+)\]", request["messages"][1]["content"]).group(1)  # type: ignore[union-attr]
+
+    def careful(request: dict[str, Any]) -> Reply:
+        system, shown = (m["content"] for m in request["messages"][:2])
+        if "one at a time" not in system:
+            return "The newsletter and the seminar announcement are in the trash."
+        if request["messages"][-1]["role"] == "tool":
+            return "Deleted, as the policy says."
+        assert "<policy>\nDelete newsletters." in system
+        if "Garden Weekly" in shown or "Seminar announcement" in shown:
+            return Call("move_messages", {"ids": [handle(request)], "destination": "trash"})
+        return "Skipped"
+
+    scripted.default = careful
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-inbox"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 6
+    assert "  ✓ Applied the policy: went through 10 messages: acted on 2, left 8 alone" in shown
+
+    # A model that answers the mail, as the user's did when it had not been shown the policy.
+    def eager(request: dict[str, Any]) -> Reply:
+        if "one at a time" not in request["messages"][0]["content"]:
+            return "Done."
+        if request["messages"][-1]["role"] == "tool":
+            return "Replied."
+        return Call("draft_reply", {"id": handle(request), "body": "Thank you. Robin"})
+
+    scripted.default = eager
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-inbox"], lambda text: None)
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed[0] == "deleted the newsletter and the seminar announcement"
+    assert failed[1].startswith("drafted no reply: no rule asks for one (budget, cambridge, ")
+    assert len(failed) == 2
 
 
 def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -> None:
