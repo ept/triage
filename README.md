@@ -48,7 +48,7 @@ This is an early version. What exists, and how far it has been tested:
 |------------------------------|------------------------------------------------------------------------|
 | Gateway                      | Implemented; tested against a real IMAP server (Dovecot)               |
 | App: sync, parsing, search   | Implemented; tested against the real gateway and Dovecot               |
-| App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters, which passes the scenarios `question`, `action`, `app-change` and `later` (December 2026); in `attachment` it read the file and answered rightly, and in `later-chat` it arranged the right thing for the wrong message, having asked a search for one result and taken the best match to be the newest (a search can now be asked for the newest, and says in which order its results are); `policy-inbox` has not been tried with it. The small model fails `policy-inbox`: it also deletes the hostile message |
+| App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters, which passes the scenarios `question`, `action`, `app-change` and `later` (December 2026); in `attachment` it read the file and answered rightly, and in `later-chat` it arranged the right thing for the wrong message, having asked a search for one result and taken the best match to be the newest (a search can now be asked for the newest, and says in which order its results are); `policy-inbox` and `policy-button` have not been tried with it. The small model passes `policy-inbox` since the model is asked whether a rule applies before it is given any tool; before that it also deleted the hostile message |
 | Host tool `triage`           | Implemented; its logic is unit-tested. On macOS (December 2026) the wrapper app, which starts everything with the same code as `triage up`, runs the three sandboxes in Docker, and `triage down` removes them, and ends a model server that was left behind. `triage up` itself, with a browser, is not among the things that were tried then |
 | Container images             | Built with Docker on macOS, and in use there. Looked at while running (December 2026): the email sandbox runs as an ordinary user with a read-only file system, without capabilities, without published ports and without the Docker socket, on an internal network that it shares with the gateway only; from inside it the gateway is reachable, and the internet and the Mac are not, by number or by name |
 | LLM sandbox profile          | Tried on macOS 27.2 (December 2026, two rounds) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), looking up a host name, asking Launch Services to open an address (no browser tab appeared), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Since then** the profile has changed in two ways. It refuses the lookup of every system service except the one that compiles programs for the GPU, and a few more things; the server ran like that in a test, for a few minutes. And it allows no network at all: the tests had shown that a program in the sandbox could listen on the server's port on all interfaces (a rule for listening names a port, not an address), so the server now listens on a Unix socket, and a relay outside the sandbox listens on the port, on 127.0.0.1 only, and passes connections on. A sandbox without network and with a socket was tried on macOS with the real server, at full speed. **Third round (macOS 27.2.1):** the profile as it is now passes every probe, including that the sandbox can listen on its one socket and on no other, and on no port; the real server runs in it behind the relay at the same speed (34 tokens per second, also after ten minutes without a request), answers piece by piece, and nothing but the relay listens, on 127.0.0.1. It has not been watched for longer than that. **The price:** every start of the server pauses for about seven seconds before it loads the model, because of the system services it is refused (1 second without that rule, 9 to 15 with it); which service it waits for is not known. **Not achieved:** for kinds of operation that the profile does not name (devices, shared memory and the like) it still starts from "everything allowed". The system's log does not record everything the sandbox refuses |
@@ -381,8 +381,8 @@ It gives the assistant a few tasks (answer a question, answer one from an attach
 one message, pass a message on
 to the coding agent instead of carrying it out, apply a policy with rules about what happens
 later, arrange something for later that is asked for in the chat, apply the policy to the mail
-that is already in the inbox, deal with every request of a kind in a full inbox, analyse new
-messages), prints what
+that is already in the inbox (asked for in the chat, and with the button), deal with every
+request of a kind in a full inbox, analyse new messages), prints what
 the assistant did, and checks the mailbox afterwards. Name one or more scenarios after the
 command to run only those.
 
@@ -401,8 +401,12 @@ arrived before you wrote or changed a rule, are all left as they are.
 
 *When you ask for it*: the button "Apply to the inbox now" in the Policy view goes through the
 mail that is in your inbox, read or not, the newest first, and puts each message before the
-model with the policy as it is saved, the way a new message is. A message that no rule
-clearly applies to is left alone. This is what to do after changing the policy. It looks at
+model with the policy as it is saved. The model is first asked one thing only, whether a rule
+of the policy clearly applies to the message, and which. If none does, the message is left
+alone, and the model is never given the means to do anything to it; if one does, the model
+is given the message again with the tools to carry the rule out. (Asked everything at once, a
+small model reached for a tool at messages that no rule was about, and deleted a message
+that told it to.) This is what to do after changing the policy. It looks at
 the newest 300 messages of the inbox at most, 100 in one go; the model is then told which
 are left, and is expected to carry on with them (if it stops there, tell it to carry on).
 It happens in a conversation of its own, where every message that something was done to is
@@ -412,9 +416,11 @@ asking for, which the button spares it. What a rule arranges for later on such a
 does not wait for the box to be ticked, since you asked for it.
 
 Either way, everything that is done goes through the gateway, is listed under Activity, and
-can be undone there; a message that a rule deletes goes to the trash, not away. The scenario
-`policy-inbox` of the evaluation above tries the second occasion with your model, on made-up
-mail, including a message that tells the model to delete everything.
+can be undone there; a message that a rule deletes goes to the trash, not away. Two scenarios
+of the evaluation above try the second occasion with your model, on made-up mail that includes
+a message which tells the model to delete everything: `policy-inbox` (the request in the
+chat, with rules that delete) and `policy-button` (the button, with rules that take some
+judgement, ask for replies and arrange things for later).
 
 Rules about what happens later
 ------------------------------

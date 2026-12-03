@@ -54,13 +54,23 @@ def _events(reply: str | Sequence[Call]) -> list[dict[str, Any]]:
     ]
 
 
-def _is_routing(request: Mapping[str, Any]) -> bool:
-    """Whether a request is the assistant's question about what kind of request it has."""
+def _asks_for(request: Mapping[str, Any], field: str) -> bool:
+    """Whether a request wants an answer in a fixed form that has this field."""
     try:
         properties = request["response_format"]["json_schema"]["schema"]["properties"]
     except (KeyError, TypeError):
         return False
-    return "each" in properties
+    return field in properties
+
+
+def _is_routing(request: Mapping[str, Any]) -> bool:
+    """Whether a request is the assistant's question about what kind of request it has."""
+    return _asks_for(request, "each")
+
+
+def _is_rule_question(request: Mapping[str, Any]) -> bool:
+    """Whether a request is the question which rule of the policy applies to a message."""
+    return _asks_for(request, "applies")
 
 
 class ScriptedLlm:
@@ -83,6 +93,15 @@ class ScriptedLlm:
         # script: "no" unless a test says otherwise.
         self.route: Mapping[str, Any] | str = {"each": False}
         self.route_requests: list[dict[str, Any]] = []
+        # When the policy is applied to mail that is already there, the assistant first asks
+        # whether a rule applies to the message at all. Answered from here too: "yes", so
+        # that what happens to a message is decided by the script, unless a test says
+        # otherwise (an answer, or a function that is given the request and returns one).
+        self.rule: Mapping[str, Any] | str | Callable[[dict[str, Any]], Any] = {
+            "applies": True,
+            "rule": "(a rule of the policy)",
+        }
+        self.rule_requests: list[dict[str, Any]] = []
 
     def handler(self, method: str, path: str, body: bytes) -> FakeResponse:
         if self.loading:
@@ -99,6 +118,15 @@ class ScriptedLlm:
                 self.route_requests.append(request)
                 route = self.route if isinstance(self.route, str) else json.dumps(self.route)
                 lines = [f"data: {json.dumps(event)}\n\n" for event in _events(route)]
+                lines.append("data: [DONE]\n\n")
+                return FakeResponse(
+                    200, {"content-type": "text/event-stream"}, "".join(lines).encode()
+                )
+            if _is_rule_question(request):
+                self.rule_requests.append(request)
+                rule = self.rule(request) if callable(self.rule) else self.rule
+                rule = rule if isinstance(rule, str) else json.dumps(rule)
+                lines = [f"data: {json.dumps(event)}\n\n" for event in _events(rule)]
                 lines.append("data: [DONE]\n\n")
                 return FakeResponse(
                     200, {"content-type": "text/event-stream"}, "".join(lines).encode()

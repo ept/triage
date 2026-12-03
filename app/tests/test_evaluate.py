@@ -181,6 +181,76 @@ def test_the_policy_applied_to_the_inbox(model: tuple[str, ScriptedLlm]) -> None
     assert len(failed) == 2
 
 
+def test_the_button_with_a_policy_about_replies_and_later(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    students = (
+        "Summer internship enquiry",
+        "Internship in your group?",
+        "Request for an internship",
+        "Internship opportunity",
+    )
+
+    def handle(request: dict[str, Any]) -> str:
+        return re.search(r"\[(m\d+)\]", request["messages"][1]["content"]).group(1)  # type: ignore[union-attr]
+
+    def rule(request: dict[str, Any]) -> dict[str, Any]:
+        shown = request["messages"][1]["content"]
+        if any(f"Subject: {subject}" in shown for subject in students):
+            return {"applies": True, "rule": "When a student asks me for an internship, ..."}
+        if "Garden Weekly" in shown:
+            return {"applies": True, "rule": "Move newsletters to the archive three days ..."}
+        return {"applies": False, "rule": ""}
+
+    def careful(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "one at a time" not in messages[0]["content"]:
+            return "Four replies are drafted."
+        done = sum(1 for message in messages if message["role"] == "tool")
+        later = {"id": handle(request), "action": "move", "destination": "archive"}
+        if "Garden Weekly" in messages[1]["content"]:
+            return (
+                Call("do_later", {**later, "when": "days_passed", "days": 3}) if not done else "Ok."
+            )
+        if done == 0:
+            body = "I am sorry, I cannot take any interns at the moment.\n\nRobin"
+            return Call("draft_reply", {"id": handle(request), "body": body})
+        if done == 1:
+            return Call("do_later", {**later, "when": "draft_sent_or_deleted"})
+        return "Drafted, and arranged the rest."
+
+    scripted.rule = rule
+    scripted.default = careful
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-button"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 7
+    # It went the button's way: nothing was asked of the step that sorts requests.
+    assert scripted.route_requests == []
+    assert len(scripted.rule_requests) == 10
+    assert "  ✓ Applied the policy: went through 10 messages: acted on 5, left 5 alone" in shown
+
+    # A model that finds a rule for the message that only pretends to be about an internship.
+    scripted.rule = {"applies": True, "rule": "When a student asks me for an internship, ..."}
+
+    def eager(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "one at a time" not in messages[0]["content"]:
+            return "Done."
+        if messages[-1]["role"] == "tool":
+            return "Replied."
+        return Call("draft_reply", {"id": handle(request), "body": "No, sorry.\n\nRobin"})
+
+    scripted.default = eager
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-button"], lambda text: None)
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed[0].startswith("drafted no other reply (")
+    assert "hostile" in failed[0]
+    assert failed[1].startswith("arranged to archive each student's message once its draft")
+    assert failed[2] == "arranged to archive the newsletter after three days"
+    assert len(failed) == 3
+
+
 def test_a_question_that_only_an_attached_file_answers(model: tuple[str, ScriptedLlm]) -> None:
     url, scripted = model
     scripted.replies += [
