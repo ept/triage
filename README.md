@@ -470,7 +470,8 @@ the model:
    is refused for now: a small model arranged it as the rule said, and then did it anyway.
    A message that the model has moved is still the message that it may act on: a rule that
    says "archive it and draft a reply" is carried out in that order by the models tried,
-   and the reply is then drafted to the message in the archive. (Until December 2026 the
+   and the reply is then drafted to the message in the archive; a moved message is not
+   moved a second time, and nothing is arranged for it. (Until December 2026 the
    app forgot a message once it had moved it, refused the draft, and did not say so: the
    message was archived, and there was no reply.) If a reply that the model set out to
    draft does not exist in the end, the line about that message says so.

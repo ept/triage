@@ -157,16 +157,48 @@ async function loadArrangements() {
   });
 }
 
+// How often the list is asked again for the messages that it could not name at first.
+const FILL_ROUNDS = 30;
+let filling = 0; // counts the loads, so that an older one stops filling in
+
+/**
+ * Adds the lines that say which message an entry was about, for entries that have none yet.
+ * Messages that this computer no longer has are fetched from the mail server a few at a
+ * time, so the list is asked again until it has them, without being drawn anew: what the
+ * user has opened in it stays open.
+ */
+async function fillIn(load, round) {
+  if (load !== filling || round > FILL_ROUNDS || byId("view-activity").hidden) return;
+  let more = false;
+  try {
+    const result = await api.activity(0);
+    if (load !== filling) return;
+    more = result.more === true;
+    for (const entry of result.entries || []) {
+      if (!entry.about) continue;
+      const item = byId("activity-list").querySelector(`.entry[data-seq="${Number(entry.seq)}"]`);
+      if (item && !item.querySelector(".entry-about")) {
+        item.querySelector(".entry-main").after(aboutLine(entry));
+      }
+    }
+  } catch {
+    return; // the list is as good as it was; the next load tries again
+  }
+  if (more) setTimeout(() => fillIn(load, round + 1), 400);
+}
+
 export async function loadActivity() {
   await loadArrangements();
+  const load = ++filling;
   await attempt(async () => {
-    const { entries } = await api.activity(0);
+    const { entries, more } = await api.activity(0);
     const list = clear(byId("activity-list"));
     // Newest first.
     for (const entry of [...(entries || [])].reverse()) list.append(entryView(entry));
     if ((entries || []).length === 0) {
       list.append(el("li", { class: "hint", text: "Nothing has been changed yet." }));
     }
+    if (more === true) setTimeout(() => fillIn(load, 1), 400);
   });
 }
 

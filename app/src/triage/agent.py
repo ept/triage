@@ -1941,11 +1941,27 @@ class _Context:
 
     # -- changing mail
 
+    def _only_once(self, message: StoredMessage, what: str) -> None:
+        """Refuse to do more to the one message of this context once it has been moved.
+
+        A message that the policy has moved can still be replied to, flagged and marked: a
+        rule may name those after the move. It is not moved a second time, and nothing is
+        arranged for it; neither was possible while a moved message was forgotten, and no
+        rule that was tried needs either.
+        """
+        if self.only is not None and not self.carrying_out and message.key != self.only:
+            raise ToolError(
+                f"the message has been moved to {message.key.folder} already, as the policy "
+                f"says; {what}"
+            )
+
     def tool_move_messages(self, arguments: dict[str, Any]) -> Outcome:
         messages = self._messages(arguments.get("ids"))
         destination = arguments.get("destination")
         if not isinstance(destination, str) or not destination.strip():
             raise ToolError("a destination is needed")
+        for message in messages:
+            self._only_once(message, "it is not moved again")
         moved = 0
         names = set()
         cards = []
@@ -2129,6 +2145,7 @@ class _Context:
 
     def tool_do_later(self, arguments: dict[str, Any]) -> Outcome:
         message = self._message(arguments.get("id"))
+        self._only_once(message, "nothing is arranged for it now")
         key = message.key
         named = arguments.get("when")
         when = LATER_WHEN.get(named) if isinstance(named, str) else None

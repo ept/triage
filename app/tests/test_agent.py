@@ -667,6 +667,46 @@ def test_a_new_message_can_be_archived_and_then_replied_to(setup: Setup) -> None
     assert setup.fake.log_entries[-1]["in_reply_to"]["folder"] == "Archive"
 
 
+def test_a_message_that_the_policy_has_moved_is_not_moved_again_or_arranged_for(
+    setup: Setup,
+) -> None:
+    # It can be replied to and flagged after its move, since a rule may name those last. To
+    # move it on, or to arrange something for it, was not possible while a moved message
+    # was forgotten, and stays impossible.
+    setup.policy.save("Archive invoices and flag them.", author="user")
+    key = setup.store.search("invoice")[0].key
+    later = {"id": "m1", "when": "days_passed", "days": 3, "action": "move"}
+    setup.scripted.replies += [
+        Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
+        Call("move_messages", {"ids": ["m1"], "destination": "trash"}),
+        Call("do_later", {**later, "destination": "trash"}),
+        Call("flag_messages", {"ids": ["m1"], "flagged": True}),
+        "Archived and flagged the invoice.",
+    ]
+    assert setup.agent.apply_policy(key) is True
+    automatic = setup.chats.find_or_create("Automatic actions")
+    tools = [i.tool for i in setup.chats.items(automatic.id) if i.tool]
+    assert [(tool["ok"], tool["summary"]) for tool in tools] == [
+        (True, "Moved 1 message to Archive"),
+        (
+            False,
+            "move_messages: the message has been moved to Archive already, as the policy "
+            "says; it is not moved again",
+        ),
+        (
+            False,
+            "do_later: the message has been moved to Archive already, as the policy says; "
+            "nothing is arranged for it now",
+        ),
+        (True, "Marked 1 message as flagged"),
+    ]
+    assert not setup.fake.accounts["work"].folders["Trash"].messages
+    (archived,) = setup.fake.accounts["work"].folders["Archive"].messages.values()
+    assert "\\Flagged" in archived.flags
+    assert not setup.agent.later.waiting()
+    assert setup.scripted.later_requests == [], "nothing is asked about a message that has gone"
+
+
 def test_nothing_is_recorded_when_no_rule_applies(setup: Setup) -> None:
     setup.policy.save("Move invoices to the archive.", author="user")
     key = setup.store.search("lunch")[0].key

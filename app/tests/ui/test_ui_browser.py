@@ -561,6 +561,40 @@ def test_activity_and_undo(ui: Session) -> None:
     ui.assert_clean()
 
 
+def test_the_list_names_messages_as_they_are_fetched_without_being_drawn_anew(
+    ui: Session,
+) -> None:
+    # Messages that this computer no longer has are fetched from the mail server a few at
+    # a time. The lines about them appear by themselves, and what is open stays open.
+    ui.backend.activity_about_later = {
+        6: {"from": ui.backend.t("Mei Tanaka"), "subject": ui.backend.t("Lecture 7")},
+        4: {"from": ui.backend.t("Old Sender"), "subject": ui.backend.t("Old subject")},
+    }
+    ui.backend.activity.insert(
+        0,
+        {"seq": 4, "time": ui.backend.activity[0]["time"], "account": "work", "op": "move",
+         "summary": ui.backend.t("Moved 1 message from INBOX to Archive"), "messages": 1,
+         "about": None, "undoable": True, "undone": False, "error": None},
+    )  # fmt: skip
+    page = ui.open("#activity")
+    marked = page.locator(".entry", has_text="Marked 2 messages as read")
+    old = page.locator('.entry[data-seq="4"]')
+    expect(old.locator(".entry-about")).to_have_count(0)
+    moved = page.locator(".entry", has_text="Moved 3 messages from INBOX to Archive")
+    moved.get_by_role("button", name="Show the 3 messages").click()
+    expect(moved.locator(".message-card")).to_have_count(2)
+
+    expect(marked.locator(".entry-about")).to_have_text("Mei Tanaka · Lecture 7 and 1 more")
+    expect(old.locator(".entry-about")).to_have_text("Old Sender · Old subject")
+    expect(moved.locator(".message-card")).to_have_count(2)
+    expect(page.locator("#activity-list .entry")).to_have_count(5)
+    # Then it stops asking.
+    asked = len(ui.backend.seen("GET", "/api/activity"))
+    page.wait_for_timeout(1200)
+    assert asked == len(ui.backend.seen("GET", "/api/activity")) == 3
+    ui.assert_clean()
+
+
 def test_what_is_still_to_come_is_listed_and_can_be_cancelled(ui: Session) -> None:
     page = ui.open("#activity")
     waiting = page.locator("#arranged-list .entry")

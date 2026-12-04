@@ -166,6 +166,8 @@ class StubBackend:
              "undoable": False, "undone": False,
              "error": t("the IMAP server refused the command")},
         ]  # fmt: skip
+        # Entries whose message is named only when the list is asked for again.
+        self.activity_about_later: dict[int, dict[str, str]] = {}
         # What the assistant has arranged to do later.
         self.arrangements: list[dict[str, Any]] = [
             {"id": 3, "time": TIME, "origin": "policy", "paused": False,
@@ -656,7 +658,12 @@ class _Handler(BaseHTTPRequestHandler):
             case ("GET", ["api", "activity"]):
                 after = int(query.get("after", 0))
                 entries = [e for e in b.activity if e["seq"] > after]
-                self._json({"entries": entries, "last_seq": b.activity[-1]["seq"]})
+                # As the app: what it could not name at first, it names when asked again.
+                more = bool(b.activity_about_later)
+                self._json({"entries": entries, "last_seq": b.activity[-1]["seq"], "more": more})
+                for seq, about in list(b.activity_about_later.items())[:1]:
+                    next(e for e in b.activity if e["seq"] == seq)["about"] = about
+                    del b.activity_about_later[seq]
             case ("GET", ["api", "activity", seq, "messages"]):
                 self._json(b.activity_messages[int(seq)])
             case ("POST", ["api", "activity", seq, "undo"]):

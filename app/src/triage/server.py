@@ -851,7 +851,11 @@ class App:
                 }
             )
         entries.reverse()
-        return JSONResponse({"entries": entries, "last_seq": log[-1].seq if log else 0})
+        # ``more``: as many messages were fetched as may be at a time, and there may be
+        # others that the list cannot name yet. Asked again, it fetches the next ones.
+        return JSONResponse(
+            {"entries": entries, "last_seq": log[-1].seq if log else 0, "more": fetch <= 0}
+        )
 
     def activity_messages(self, request: Request) -> Response:
         """The messages that an operation was about, where they are now.

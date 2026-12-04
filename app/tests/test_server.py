@@ -413,11 +413,12 @@ def test_a_message_that_was_moved_can_be_shown_however_old_it_is(setup: Setup) -
     )
     assert setup.app.sync.sync_all().errors == []
     assert setup.app.store.search("agenda") == []
-    listed = setup.http.get("/api/activity").json()["entries"]
-    assert [e["about"] for e in listed] == [
+    listed = setup.http.get("/api/activity").json()
+    assert [e["about"] for e in listed["entries"]] == [
         {"from": "Kim Placeholder", "subject": "Old minutes"},
         {"from": "Kim Placeholder", "subject": "Old agenda"},
     ]
+    assert listed["more"] is False
     found = setup.http.get("/api/activity/2/messages").json()
     assert [(c["folder"], c["subject"]) for c in found["messages"]] == [("Archive", "Old agenda")]
     # It stays for a while, through the syncs that follow.
@@ -447,6 +448,36 @@ def test_a_message_that_was_moved_can_be_shown_however_old_it_is(setup: Setup) -
     gone = setup.http.get(f"/api/messages/{encode_key(agenda.key)}")
     assert gone.status_code == 404
     assert "moved to Archive, and is no longer there" in gone.json()["error"]["message"]
+
+
+def test_the_list_fetches_what_it_lacks_a_few_messages_at_a_time(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server, "ACTIVITY_FETCHED", 2)
+    long_ago = datetime.now(UTC) - timedelta(days=200)
+    for number in range(5):
+        setup.deliver(sender=KIM, subject=f"Old note {number}", text="Long ago.\n", date=long_ago)
+    assert setup.app.sync.sync_all().errors == []
+    inbox = setup.app.gateway.folder_status("work", "INBOX").uid_validity
+    for note in setup.app.store.search("note", limit=10):
+        setup.app.gateway.move_messages("work", "INBOX", inbox, [note.key.uid], "Archive")
+    assert setup.app.sync.sync_all().errors == []
+    assert setup.app.store.search("note") == []
+
+    def named() -> tuple[list[bool], bool]:
+        listed = setup.http.get("/api/activity").json()
+        return [e["about"] is not None for e in listed["entries"]], listed["more"]
+
+    # The newest entries first; and it says for as long as there may be more to fetch.
+    assert named() == ([False, False, False, True, True], True)
+    assert named() == ([False, True, True, True, True], True)
+    assert named() == ([True] * 5, False)
+    # One that is gone from the server is asked for once, and then no longer counted.
+    archive = setup.fake.accounts["work"].folders["Archive"]
+    del archive.messages[min(archive.messages)]
+    assert setup.app.sync.sync_all().errors == []
+    assert named() == ([False, True, True, True, True], False)
+    assert named() == ([False, True, True, True, True], False)
 
 
 def test_the_draft_of_an_operation_and_operations_without_messages(setup: Setup) -> None:
