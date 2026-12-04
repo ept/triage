@@ -284,9 +284,20 @@ def test_activity_and_undo(setup: Setup) -> None:
     assert setup.http.post(f"/api/activity/{entries[0]['seq']}/undo").status_code == 200
     assert len(trash) == 0
     assert len(setup.fake.accounts["work"].folders["INBOX"].messages) == 2
+    # The undo is shown at the entry that it undid. The move back is in the gateway's log
+    # like everything else, and is not listed as something new that was done.
     after = setup.http.get("/api/activity").json()
-    assert [e["undone"] for e in after["entries"]] == [True, False]
+    assert [(e["seq"], e["undone"]) for e in after["entries"]] == [(1, True)]
     assert after["last_seq"] == 2
+    assert setup.app.chats.undoing() == {1: 2}
+    # The message is back at once, in the local copy too, and "m1" still means it.
+    assert [m.subject for m in setup.app.store.list_folder("work", "INBOX")].count(
+        "Invoice 1042"
+    ) == 1
+    setup.scripted.replies += [Call("read_message", {"id": "m1"}), "It is the invoice."]
+    events = setup.chat(conversation, "What does it say?")
+    tools = [data["tool"] for kind, data in events if kind == "item" and data.get("tool")]
+    assert [tool["ok"] for tool in tools] == [True], tools
     assert setup.http.post(f"/api/activity/{entries[0]['seq']}/undo").status_code == 400
     assert setup.http.post("/api/activity/99/undo").status_code == 404
     assert setup.http.get("/api/activity", params={"after": "x"}).status_code == 400
@@ -350,6 +361,92 @@ def test_the_messages_of_an_operation_are_found_where_they_are_now(setup: Setup)
     assert found["missing"] == 1
 
     assert setup.http.get("/api/activity/99/messages").status_code == 404
+
+
+def test_the_list_says_which_message_an_operation_was_about(setup: Setup) -> None:
+    gateway = setup.app.gateway
+    inbox = gateway.folder_status("work", "INBOX").uid_validity
+    uids = sorted(setup.fake.accounts["work"].folders["INBOX"].messages)
+    gateway.set_flags("work", "INBOX", inbox, uids, add=["\\Seen"])
+    gateway.move_messages("work", "INBOX", inbox, uids[:1], "Archive")
+    gateway.create_folder("work", "Projects")
+
+    entries = setup.http.get("/api/activity").json()["entries"]
+    assert [(e["op"], e["messages"], e["about"]) for e in entries] == [
+        # Of several messages, the first.
+        ("flags", 2, {"from": "Alex Sample", "subject": "Invoice 1042"}),
+        ("move", 1, {"from": "Alex Sample", "subject": "Invoice 1042"}),
+        ("create_folder", 0, None),
+    ]
+
+
+def test_a_message_that_was_moved_can_be_shown_however_old_it_is(setup: Setup) -> None:
+    """Of the archive, the local copy keeps the last months only. A message from the inbox
+    that is older than that used to be gone from the local copy once it had been moved
+    there, and the list of what was done could not show it."""
+    long_ago = datetime.now(UTC) - timedelta(days=200)
+    for subject in ("Old minutes", "Old agenda"):
+        setup.deliver(sender=KIM, subject=subject, text="From long ago.\n", date=long_ago)
+    assert setup.app.sync.sync_all().errors == []
+    minutes = setup.app.store.search("minutes")[0]
+    agenda = setup.app.store.search("agenda")[0]
+
+    # Moved by the assistant: the local copy follows the message, and keeps it.
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    setup.scripted.replies += [
+        Call("search_mail", {"query": "minutes"}),
+        Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
+        "Archived.",
+    ]
+    setup.chat(conversation, "Archive the old minutes")
+    assert setup.app.sync.sync_all().errors == []
+    assert setup.app.sync.sync_all().errors == []
+    found = setup.http.get("/api/activity/1/messages").json()
+    assert [(c["folder"], c["subject"]) for c in found["messages"]] == [("Archive", "Old minutes")]
+    assert found["missing"] == 0
+    assert setup.http.get(f"/api/messages/{encode_key(minutes.key)}").json()["folder"] == "Archive"
+
+    # Moved before the app did that (here: straight through the gateway), and fetched
+    # again since: the local copy has it nowhere. It is fetched from the mail server.
+    setup.app.gateway.move_messages(
+        "work", "INBOX", agenda.key.uid_validity, [agenda.key.uid], "Archive"
+    )
+    assert setup.app.sync.sync_all().errors == []
+    assert setup.app.store.search("agenda") == []
+    listed = setup.http.get("/api/activity").json()["entries"]
+    assert [e["about"] for e in listed] == [
+        {"from": "Kim Placeholder", "subject": "Old minutes"},
+        {"from": "Kim Placeholder", "subject": "Old agenda"},
+    ]
+    found = setup.http.get("/api/activity/2/messages").json()
+    assert [(c["folder"], c["subject"]) for c in found["messages"]] == [("Archive", "Old agenda")]
+    # It stays for a while, through the syncs that follow.
+    assert setup.app.sync.sync_all().errors == []
+    assert setup.http.get(f"/api/messages/{encode_key(agenda.key)}").json()["subject"] == (
+        "Old agenda"
+    )
+
+    # What is gone from the server as well is asked for once, and then reported missing.
+    archive = setup.fake.accounts["work"].folders["Archive"]
+    for uid in list(archive.messages):
+        del archive.messages[uid]
+    assert setup.app.sync.sync_all().errors == []
+
+    def fetches() -> int:
+        return sum(path == "/v1/messages/fetch" for _, path in setup.fake.requests)
+
+    before = fetches()
+    for _ in range(2):
+        assert setup.http.get("/api/activity/2/messages").json() == {"messages": [], "missing": 1}
+        assert [e["about"] for e in setup.http.get("/api/activity").json()["entries"]] == [
+            None,
+            None,
+        ]
+    # Each of the two messages once, however often the list is asked for.
+    assert fetches() - before == 2
+    gone = setup.http.get(f"/api/messages/{encode_key(agenda.key)}")
+    assert gone.status_code == 404
+    assert "moved to Archive, and is no longer there" in gone.json()["error"]["message"]
 
 
 def test_the_draft_of_an_operation_and_operations_without_messages(setup: Setup) -> None:
@@ -503,6 +600,49 @@ def test_change_requests_and_the_coding_agent(setup: Setup) -> None:
     assert [r["state"] for r in status["change_requests"]] == ["approved", "pending"]
     assert status["change_requests"][0]["id"] == request["id"]
     assert setup.http.get("/api/coding", params={"after": "x"}).status_code == 400
+
+    # The user may change the text in the window that asks for their approval (a gateway
+    # that knows of it says so). What is shown from then on is what was sent.
+    reply = coding["requests"][1]["id"]
+    assert coding["requests"][1]["edited"] is False
+    setup.fake.decide_change_request(reply, approve=True, text="Yes, a dark blue.")
+    coding = setup.http.get("/api/coding").json()
+    assert [(r["state"], r["text"], r["edited"]) for r in coding["requests"]] == [
+        ("approved", "Please add a dark mode", False),
+        ("approved", "Yes, a dark blue.", True),
+    ]
+    status = setup.http.get("/api/status").json()
+    assert status["change_requests"] == [
+        {"id": request["id"], "state": "approved"},
+        {"id": reply, "state": "approved", "edited": True, "text": "Yes, a dark blue."},
+    ]
+
+
+def test_a_request_made_in_the_chat_shows_the_text_as_the_user_sent_it(setup: Setup) -> None:
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    setup.scripted.route = {"about": "app"}
+    events = setup.chat(conversation, "Please show the sender Kim Placeholder in bold")
+    request = events[1][1]["change_request"]
+    setup.fake.decide_change_request(request["id"], approve=True, text="Show senders in bold")
+    # The notification comes without the text; the app asks for it.
+    notification = {"id": request["id"], "state": "approved", "edited": True}
+    setup.app._handle_event("change_request", datetime.now(UTC), notification)
+    assert setup.app.chats.change_requests()[0]["text"] == "Show senders in bold"
+    items = setup.http.get(f"/api/conversations/{conversation}").json()["items"]
+    assert items[1]["change_request"] == {
+        "id": request["id"],
+        "kind": "feature",
+        "state": "approved",
+        "text": "Show senders in bold",
+        "edited": True,
+    }
+    # One that is approved as it was says so.
+    events = setup.chat(conversation, "And make the window wider")
+    second = events[1][1]["change_request"]
+    setup.fake.decide_change_request(second["id"], approve=True)
+    items = setup.http.get(f"/api/conversations/{conversation}").json()["items"]
+    assert items[-2]["change_request"]["text"] == "And make the window wider"
+    assert items[-2]["change_request"]["edited"] is False
 
 
 def test_what_was_arranged_for_later_is_listed_carried_out_and_can_be_cancelled(
@@ -688,11 +828,11 @@ def test_a_link_to_a_message_still_works_after_the_message_was_moved(setup: Setu
     old = encode_key(newsletter.key)
     assert [[c["key"] for c in i["messages"]] for i in items[:2]] == [[old], [old]]
 
-    # Until the mail has been fetched again, the app knows where the message went, but has
-    # nothing to show.
+    # The local copy has followed the message, so it can be shown before the mail has been
+    # fetched again, and afterwards.
     early = setup.http.get(f"/api/messages/{old}")
-    assert early.status_code == 404
-    assert "moved to Trash" in early.json()["error"]["message"]
+    assert early.status_code == 200, early.text
+    assert early.json()["folder"] == "Trash"
 
     assert setup.app.sync.sync_all().errors == []
     shown = setup.http.get(f"/api/messages/{old}")

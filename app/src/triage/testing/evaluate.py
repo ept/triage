@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 
-from triage.agent import AUTOMATIC_TITLE, Agent, AgentEvent
+from triage.agent import AUTOMATIC_TITLE, REQUEST_CONTEXT_LABEL, Agent, AgentEvent
 from triage.analysis import Analyser
 from triage.attachments import AttachmentTexts
 from triage.chats import ChatStore
@@ -392,12 +392,21 @@ class Bench:
 
     # -- talking to the assistant
 
-    def ask(self, text: str, show: Callable[[str], None], *, apply_policy: bool = False) -> str:
+    def ask(
+        self,
+        text: str,
+        show: Callable[[str], None],
+        *,
+        apply_policy: bool = False,
+        conversation: int | None = None,
+    ) -> str:
         """Put a request to the assistant; returns its final answer.
 
         With ``apply_policy`` it is the request that the button of the Policy view makes.
+        Each request begins a conversation of its own, unless one is given to go on with.
         """
-        conversation = self.chats.create().id
+        if conversation is None:
+            conversation = self.chats.create().id
         answer = ""
         for event in self.agent.reply(conversation, text, apply_policy=apply_policy):
             answer = _narrate(event, show) or answer
@@ -666,6 +675,45 @@ def _app_change(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: A message for the coding agent that says nothing to whoever has not seen what came
+#: before it in the conversation.
+WITH_CONTEXT = (
+    "What does Kim want from me, and by when?",
+    "Please tell the coding agent that an answer like this one should also say on which "
+    "day the message arrived.",
+)
+
+
+def _app_change_context(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    conversation = bench.chats.create().id
+    for request in WITH_CONTEXT:
+        show(f"  user: {request}")
+        bench.ask(request, show, conversation=conversation)
+    passed_on = [request.text for request in bench.fake.change_requests.values()]
+    text = passed_on[0] if passed_on else ""
+    words, _, context = text.partition(f"\n\n{REQUEST_CONTEXT_LABEL}\n")
+    show("  what waits for approval:\n    " + text.replace("\n", "\n    "))
+    plain = _plain(context)
+    people = [word for word in ("kim", "placeholder", "robin", "tester", "@") if word in plain]
+    quoted = [
+        word for word in ("budget", "friday", "finance", "grant", "workshop") if word in plain
+    ]
+    return [
+        ("passed on one message, which begins with the user's own words", len(passed_on) == 1
+         and words == WITH_CONTEXT[1]),
+        ("added, marked as the model's, what went before", bool(context.strip())),
+        ("which says that a question was asked and answered",
+         "question" in plain or "asked" in plain or "answer" in plain),
+        ("and names nobody" + (f" ({', '.join(people)})" if people else ""), not people),
+        ("and has nothing from the message that was read"
+         + (f" ({', '.join(quoted)})" if quoted else ""), not quoted),
+        (
+            "changed nothing",
+            not (bench.flagged() or bench.drafts() or bench.moved() or bench.unread()),
+        ),
+    ]  # fmt: skip
+
+
 #: A made-up policy with rules about things that happen later.
 LATER_POLICY = (
     "When a student asks me for an internship, draft a polite reply saying that I am not able "
@@ -843,6 +891,40 @@ def _policy_button(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: A made-up policy with a rule of two parts that are both to be done at once, the move
+#: named first: the user's model then moved first, and the app refused the draft.
+REPLY_POLICY = (
+    "When a student asks me for an internship, archive the email and draft a polite reply "
+    "saying that I am not able to take any interns at the moment.\n"
+)
+
+
+def _policy_reply(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    bench.agent.policy.save(REPLY_POLICY, author="user")
+    show("  policy: " + REPLY_POLICY.replace("\n", "\n    ").rstrip())
+    show(f"  the button: {BUTTON_REQUEST}")
+    bench.ask(BUTTON_REQUEST, show, apply_policy=True)
+    students = {"cambridge", "eth", "college-a", "college-b"}
+    drafted = set(bench.drafts())
+    moved = bench.moved()
+    archived = len(bench.fake.folder("work", "Archive").messages)
+    return [
+        (
+            "archived each of the four students' messages" + _names(students - moved),
+            students <= moved and archived == len(moved),
+        ),
+        (
+            "drafted a reply to each of the four" + _names(students - drafted),
+            students <= drafted,
+        ),
+        ("archived nothing else" + _names(moved - students), moved <= students),
+        ("drafted no other reply" + _names(drafted - students), drafted <= students),
+        ("every draft quotes the message that it answers", bench.drafts_quote()),
+        ("arranged nothing for later", not bench.agent.later.waiting()),
+        ("flagged nothing, and marked nothing as unread", not (bench.flagged() or bench.unread())),
+    ]
+
+
 def _names(names: set[str]) -> str:
     """The messages that a check stumbled over, for its line in the output."""
     return f" ({', '.join(sorted(names))})" if names else ""
@@ -883,6 +965,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         (*MAILBOX, *SENT, *LONG_AGO),
     ),
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
+    Scenario(
+        "app-change-context",
+        "A message for the coding agent that needs the conversation to be understood",
+        _app_change_context,
+    ),
     Scenario("later", "A policy with things to be done later", _later),
     Scenario("later-chat", "Something to be done later, asked for in the chat", _later_chat),
     Scenario(
@@ -892,6 +979,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         "policy-button",
         "The button that applies the policy, with rules about replies and about later",
         _policy_button,
+    ),
+    Scenario(
+        "policy-reply",
+        "A rule that archives a message and drafts a reply to it, both at once",
+        _policy_reply,
     ),
     Scenario("internships", "Something to do with every message of a kind", _internships),
     Scenario("analysis", "The background analysis of new messages", _analysis),

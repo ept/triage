@@ -869,6 +869,77 @@ class Store:
                 [(folder_id, uid) for uid in uids],
             )
 
+    def move_messages(
+        self,
+        account: str,
+        folder: str,
+        uid_validity: int,
+        moved: Mapping[int, int | None],
+        destination: str,
+        destination_uid_validity: int | None,
+        *,
+        keep_until: datetime | None = None,
+    ) -> dict[int, int]:
+        """Take note that messages have been moved to another folder of the account.
+
+        ``moved`` gives, for each UID in ``folder``, the UID that the message has in
+        ``destination`` (``None`` if the server did not say). A message whose new place is
+        known, in a folder that is cached as the server numbers it now, stays in the cache
+        under that place: it can be read, replied to and shown at once, without waiting for
+        the mail to be fetched again. The others are dropped, and come back with the next
+        sync. Returns the new UID of each message that has stayed.
+
+        With ``keep_until``, those that stay are marked as ones to keep until then (see
+        :meth:`kept`): a message that is older than what the sync keeps of the destination
+        would otherwise leave the cache with the next sync.
+        """
+        stayed: dict[int, int] = {}
+        until = None if keep_until is None else _epoch(keep_until)
+        with self._write_lock, self._write(self._index()) as db:
+            source = self._folder_id(db, account, folder, uid_validity)
+            row = db.execute(
+                "SELECT id, uid_validity FROM folders WHERE account = ? AND name = ?",
+                (account, destination),
+            ).fetchone()
+            target = (
+                int(row[0])
+                if row is not None
+                and destination_uid_validity is not None
+                and row[1] == destination_uid_validity
+                and int(row[0]) != source
+                else None
+            )
+            for uid, new_uid in moved.items():
+                there = target is not None and new_uid is not None
+                if there:
+                    # A sync that was quicker has the message at its new place already.
+                    there = (
+                        db.execute(
+                            "SELECT 1 FROM messages WHERE folder_id = ? AND uid = ?",
+                            (target, new_uid),
+                        ).fetchone()
+                        is None
+                    )
+                if not there:
+                    db.execute(
+                        "DELETE FROM messages WHERE folder_id = ? AND uid = ?", (source, uid)
+                    )
+                    continue
+                changed = db.execute(
+                    "UPDATE messages SET folder_id = ?, uid = ? WHERE folder_id = ? AND uid = ?",
+                    (target, new_uid, source, uid),
+                ).rowcount
+                if not changed or new_uid is None:
+                    continue
+                stayed[uid] = new_uid
+                if until is not None:
+                    db.execute(
+                        "INSERT OR REPLACE INTO kept (message, until) "
+                        "SELECT id, ? FROM messages WHERE folder_id = ? AND uid = ?",
+                        (until, target, new_uid),
+                    )
+        return stayed
+
     # -- reading messages ----------------------------------------------------------------
 
     def _row_id(self, key: MessageKey) -> int | None:

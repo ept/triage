@@ -731,6 +731,50 @@ def test_analysis_follows_a_message_to_another_folder(filled: Store) -> None:
     assert filled.get_analysis(key(60, account="home")) is None
 
 
+def test_a_moved_message_stays_in_the_cache_at_its_new_place(filled: Store) -> None:
+    filled.set_analysis(key(1), "v1", {"summary": "Dates"})
+    later = T0 + timedelta(days=30)
+    stayed = filled.move_messages(
+        "work", "INBOX", VALIDITY, {1: 50, 2: None, 99: 51}, "Archive", VALIDITY, keep_until=later
+    )
+    # The first is there under its new number; the second went to an unknown place, and is
+    # dropped; the third was never in the cache.
+    assert stayed == {1: 50}
+    assert filled.get_message(key(1)) is None
+    assert filled.get_message(key(2)) is None
+    moved = filled.get_message(key(50, "Archive"))
+    assert moved is not None
+    assert (moved.subject, moved.seen) == ("Lighthouse schedule", True)
+    assert filled.get_raw(key(50, "Archive")) is not None
+    assert filled.get_analysis(key(50, "Archive")) is not None
+    # It is found by what it says, where it is now, and is part of its conversation.
+    assert uids(filled.search("lighthouse dates")) == [("work", "Archive", 50)]
+    assert filled.kept("work", "Archive", T0) == {50}
+    assert filled.kept("work", "Archive", later) == set()
+
+    # A folder that is not cached as the server numbers it now takes nothing: the message
+    # comes back with the next sync.
+    assert filled.move_messages("work", "INBOX", VALIDITY, {3: 60}, "Archive", VALIDITY + 1) == {}
+    assert filled.get_message(key(3)) is None
+    assert filled.get_message(key(60, "Archive")) is None
+    assert filled.move_messages("work", "INBOX", VALIDITY, {4: 61}, "Nowhere", VALIDITY) == {}
+    assert filled.get_message(key(4)) is None
+    with pytest.raises(StaleFolderError):
+        filled.move_messages("work", "INBOX", VALIDITY + 1, {5: 62}, "Archive", VALIDITY)
+
+    # A sync that was quicker has the message at its new place already: one copy stays.
+    raw = filled.get_raw(key(50, "Archive"))
+    assert raw is not None
+    filled.add_messages("work", "INBOX", VALIDITY, [new(7, raw)])
+    assert filled.move_messages("work", "Archive", VALIDITY, {50: 7}, "INBOX", VALIDITY) == {}
+    assert filled.get_message(key(50, "Archive")) is None
+    assert filled.get_message(key(7)) is not None
+
+    index = sqlite3.connect(filled.cache_dir / INDEX_FILE)
+    index.execute("INSERT INTO messages_fts (messages_fts, rank) VALUES ('integrity-check', 1)")
+    index.close()
+
+
 def test_unanalysed_returns_duplicates_once(filled: Store) -> None:
     raw = filled.get_raw(key(3))
     assert raw is not None

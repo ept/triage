@@ -29,7 +29,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from triage import activity
+from triage import activity, older
 from triage.agent import Agent
 from triage.analysis import Analyser
 from triage.attachments import AttachmentTexts, kind_of
@@ -40,7 +40,7 @@ from triage.llm import LlmClient, LlmError, LlmLoadingError
 from triage.mime import attachment_content, split_quoted
 from triage.policy import PolicyError, PolicyStore
 from triage.settings import SettingsStore
-from triage.store import MessageKey, MessageSummary, Store
+from triage.store import MessageKey, MessageSummary, Store, StoreError
 from triage.sync import SyncEngine, SyncSnapshot
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,11 @@ AUTOMATIC_MAX_AGE = timedelta(days=2)
 MAX_CHAT_TEXT = 20_000
 #: The activity view shows this many operations, the latest ones.
 ACTIVITY_SHOWN = 500
+#: How many messages that the local copy lacks are fetched from the mail server at most
+#: when the list of operations is asked for, so that the list can say what they were.
+ACTIVITY_FETCHED = 20
+#: The same, when the user asks to see the messages of one operation.
+ENTRY_FETCHED = 50
 #: How long the answer to "is the local model there?" is reused: while it is, and while it is
 #: not (when the user is waiting for it, and it may be there a moment later).
 LLM_STATUS_AGE = 10.0
@@ -127,6 +132,12 @@ def _sync_json(snapshot: SyncSnapshot) -> dict[str, Any]:
     }
 
 
+def _sender(message: MessageSummary) -> str:
+    """Who a message is from, in a few words: the name, or the address if there is none."""
+    first = message.from_[0] if message.from_ else None
+    return "" if first is None else (first.name or first.address)
+
+
 def _addresses(addresses: Any) -> list[dict[str, str]]:
     return [{"name": a.name, "address": a.address} for a in addresses]
 
@@ -166,6 +177,8 @@ class App:
             time_zone=lambda: self.settings.get().time_zone,
         )
         self._agent_lock = threading.Lock()
+        # Places at which the mail server has no message, as far as it was asked.
+        self._not_on_server: set[tuple[str, activity.Place]] = set()
         self._stopping = threading.Event()
         self._threads: list[threading.Thread] = []
         self._notices: deque[dict[str, str]] = deque(maxlen=20)
@@ -311,7 +324,16 @@ class App:
         elif kind == "change_request":
             request_id, state = data.get("id"), data.get("state")
             if isinstance(request_id, str) and isinstance(state, str):
-                self.chats.set_change_request_state(request_id, state)
+                sent = None
+                if data.get("edited") is True:
+                    # The user changed the text before they approved it: show what was sent.
+                    try:
+                        sent = self.gateway.change_request(request_id).text
+                    except GatewayError:
+                        # It stays as it is noted here, and is asked about again, with
+                        # its text, when it is next shown.
+                        return
+                self.chats.set_change_request_state(request_id, state, sent)
 
     # -- cached lookups ------------------------------------------------------------------
 
@@ -376,23 +398,32 @@ class App:
         for request in requests:
             if request["state"] != "pending":
                 continue
+            sent = None
             try:
-                state = self.gateway.change_request(request["id"]).state
+                current = self.gateway.change_request(request["id"])
+                state, sent = current.state, current.text
             except NotFoundError:
                 state = "expired"  # the gateway was restarted and has forgotten it
             except GatewayError:
                 continue
             if state != request["state"]:
-                self.chats.set_change_request_state(request["id"], state)
+                self.chats.set_change_request_state(request["id"], state, sent)
                 request["state"] = state
+                if sent is not None:
+                    request["text"], request["edited"] = sent, True
         return requests
 
-    def _item_json(self, item: Item, requests: Mapping[str, str]) -> dict[str, Any]:
+    def _item_json(self, item: Item, requests: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
         """An item as the interface sees it, with the current state of what it refers to."""
         data = item.to_json()
         change_request = data["change_request"]
         if change_request and change_request.get("id") in requests:
-            data["change_request"] = {**change_request, "state": requests[change_request["id"]]}
+            # Its state now, and its text as it was sent, if the user changed it.
+            now = requests[change_request["id"]]
+            data["change_request"] = {
+                **change_request,
+                **{name: now[name] for name in ("state", "text", "edited")},
+            }
         proposal = data["policy_proposal"]
         if proposal:
             current = self.policy.proposal(proposal.get("id", ""))
@@ -486,7 +517,13 @@ class App:
                 "notices": list(self._notices),
                 "pending_change_requests": sum(r["state"] == "pending" for r in requests),
                 # So that a request shown in the chat can say what was decided about it.
-                "change_requests": [{"id": r["id"], "state": r["state"]} for r in requests],
+                # With the text of those that the user changed before approving them, so
+                # that a page which shows the request can show what was sent.
+                "change_requests": [
+                    {"id": r["id"], "state": r["state"]}
+                    | ({"edited": True, "text": r["text"]} if r["edited"] else {})
+                    for r in requests
+                ],
                 "pending_policy_proposals": sum(
                     p.state == "pending" for p in self.policy.proposals()
                 ),
@@ -510,8 +547,8 @@ class App:
         conversation = self.chats.conversation(conversation_id)
         if conversation is None:
             raise Problem(404, "not_found", "There is no such conversation.")
-        states = {r["id"]: r["state"] for r in self._refresh_change_requests()}
-        items = [self._item_json(item, states) for item in self.chats.items(conversation_id)]
+        requests = {r["id"]: r for r in self._refresh_change_requests()}
+        items = [self._item_json(item, requests) for item in self.chats.items(conversation_id)]
         return JSONResponse({**conversation.to_json(), "items": items})
 
     async def post_message(self, request: Request) -> Response:
@@ -583,20 +620,58 @@ class App:
             log = []
         place = activity.Place(key.folder, key.uid_validity, key.uid)
         trail = activity.follow(key.account, place, log)
-        for later in reversed(trail[1:]):
-            moved = MessageKey(key.account, later.folder, later.uid_validity, later.uid)
-            if self.store.get_summary(moved) is not None:
-                return moved
+        found = self._find(key.account, trail)
+        if found is None and self._bring(key.account, trail[-1:]):
+            # A message that is older than what is kept of the folder it was moved to.
+            found = self._find(key.account, trail)
+        if found is not None:
+            return found.key
         if len(trail) > 1:
             # The mail is fetched a moment after it was changed; make sure that it will be.
             self._sync_wanted.set()
             raise Problem(
                 404,
                 "not_found",
-                f"The message was moved to {trail[-1].folder}, and the mail there has not "
-                "been fetched again yet. Try again in a moment.",
+                f"The message was moved to {trail[-1].folder}, and is no longer there: it "
+                "was moved or deleted since, outside this app.",
             )
         raise Problem(404, "not_found", "The message is no longer in this folder.")
+
+    def _find(self, account: str, trail: list[activity.Place]) -> MessageSummary | None:
+        """The message at the latest place of its trail at which the local copy has it."""
+        for place in reversed(trail):
+            key = MessageKey(account, place.folder, place.uid_validity, place.uid)
+            summary = self.store.get_summary(key)
+            if summary is not None:
+                return summary
+        return None
+
+    def _bring(self, account: str, places: list[activity.Place]) -> bool:
+        """Fetch messages that the local copy lacks from the mail server (see ``older.bring``).
+
+        Returns whether any came. What the server does not have either is remembered, so
+        that it is not asked for again and again.
+        """
+        groups: dict[tuple[str, int], list[int]] = {}
+        for place in places:
+            if (account, place) not in self._not_on_server:
+                groups.setdefault((place.folder, place.uid_validity), []).append(place.uid)
+        came = False
+        for (folder, uid_validity), uids in groups.items():
+            try:
+                there = older.bring(
+                    self.gateway, self.store, account, folder, uid_validity, uids, datetime.now(UTC)
+                )
+            except (GatewayError, StoreError) as exc:
+                logger.warning("could not fetch from %s/%s: %s", account, folder, exc)
+                continue
+            came = came or bool(there)
+            if len(self._not_on_server) > 10_000:
+                self._not_on_server.clear()
+            for uid in uids:
+                if uid not in there:
+                    self._not_on_server.add((account, activity.Place(folder, uid_validity, uid)))
+        return came
 
     def message(self, request: Request) -> Response:
         key = self._locate(request)
@@ -707,6 +782,32 @@ class App:
                 if not page.entries or entries[-1].seq >= page.last_seq:
                     return list(entries)
 
+    def _about(
+        self, entry: LogEntry, moves: activity.Onward, fetch: int
+    ) -> tuple[list[MessageSummary | None], int]:
+        """The messages that an operation was about, where they are now.
+
+        ``None`` stands for one that cannot be found: moved or deleted since by something
+        other than this app. Up to ``fetch`` messages that the local copy lacks are fetched
+        from the mail server; the second value says how many of those were.
+        """
+        if entry.op == "draft":
+            folder, message_id = entry.data.get("folder"), entry.data.get("message_id")
+            if isinstance(folder, str) and isinstance(message_id, str):
+                return [self.store.find_by_message_id(entry.account, folder, message_id)], 0
+            return [], 0
+        trails = activity.trails(entry, moves)
+        found = [self._find(entry.account, trail) for trail in trails]
+        lacking = [
+            trail[-1]
+            for trail, summary in zip(trails, found, strict=True)
+            # What the server was asked for in vain does not use up what may be fetched.
+            if summary is None and trail and (entry.account, trail[-1]) not in self._not_on_server
+        ][: max(fetch, 0)]
+        if lacking and self._bring(entry.account, lacking):
+            found = [self._find(entry.account, trail) for trail in trails]
+        return found, len(lacking)
+
     def activity(self, request: Request) -> Response:
         try:
             after = int(request.query_params.get("after", "0"))
@@ -714,48 +815,56 @@ class App:
             raise Problem(400, "bad_request", "after must be a number.") from exc
         log = self._log()
         undone = self.chats.undone()
-        entries = [
-            {
-                "seq": entry.seq,
-                "time": entry.time.isoformat(),
-                "account": entry.account,
-                "op": entry.op,
-                "summary": activity.describe(entry),
-                "messages": activity.message_count(entry),
-                "undoable": activity.undoable(entry),
-                "undone": entry.seq in undone,
-                "error": entry.data.get("error"),
-            }
-            for entry in log[-ACTIVITY_SHOWN:]
-            if entry.seq > after
-        ]
+        # An undo is shown at the entry that it undid, and not as something new that was done.
+        undoing = activity.reversals(log, undone, self.chats.undoing())
+        moves = activity.onward(log)
+        shown = [e for e in log if e.seq not in undoing][-ACTIVITY_SHOWN:]
+        entries = []
+        fetch = ACTIVITY_FETCHED
+        # The newest first: if not all can be fetched, the ones at the top of the list are.
+        for entry in reversed(shown):
+            if entry.seq <= after:
+                continue
+            about = None
+            if activity.message_count(entry) > 0:
+                found, fetched = self._about(entry, moves, fetch)
+                fetch -= fetched
+                first = next((summary for summary in found if summary is not None), None)
+                if first is not None:
+                    about = {
+                        # A draft is the user's own: what it is called says enough.
+                        "from": "" if entry.op == "draft" else _sender(first),
+                        "subject": first.subject,
+                    }
+            entries.append(
+                {
+                    "seq": entry.seq,
+                    "time": entry.time.isoformat(),
+                    "account": entry.account,
+                    "op": entry.op,
+                    "summary": activity.describe(entry),
+                    "messages": activity.message_count(entry),
+                    "about": about,
+                    "undoable": activity.undoable(entry),
+                    "undone": entry.seq in undone,
+                    "error": entry.data.get("error"),
+                }
+            )
+        entries.reverse()
         return JSONResponse({"entries": entries, "last_seq": log[-1].seq if log else 0})
 
     def activity_messages(self, request: Request) -> Response:
         """The messages that an operation was about, where they are now.
 
         ``missing`` counts those that the app cannot find: moved or deleted since by
-        something other than this app, or not fetched yet.
+        something other than this app.
         """
         seq = request.path_params["seq"]
         log = self._log()
         entry = next((e for e in log if e.seq == seq), None)
         if entry is None:
             raise Problem(404, "not_found", "There is no such entry.")
-        found: list[MessageSummary | None] = []
-        if entry.op == "draft":
-            folder, message_id = entry.data.get("folder"), entry.data.get("message_id")
-            if isinstance(folder, str) and isinstance(message_id, str):
-                found.append(self.store.find_by_message_id(entry.account, folder, message_id))
-        else:
-            for trail in activity.trails(entry, (e for e in log if e.seq > seq)):
-                summary = None
-                for place in reversed(trail):
-                    key = MessageKey(entry.account, place.folder, place.uid_validity, place.uid)
-                    summary = self.store.get_summary(key)
-                    if summary is not None:
-                        break
-                found.append(summary)
+        found, _ = self._about(entry, activity.onward(log), ENTRY_FETCHED)
         cards = [message_card(summary) for summary in found if summary is not None]
         return JSONResponse({"messages": cards, "missing": len(found) - len(cards)})
 
@@ -793,10 +902,29 @@ class App:
         if seq in self.chats.undone():
             raise Problem(400, "bad_request", "This has already been undone.")
         try:
-            activity.undo(self.gateway, entry)
+            result = activity.undo(self.gateway, entry)
         except activity.UndoError as exc:
             raise Problem(400, "bad_request", "This cannot be undone.") from exc
-        self.chats.mark_undone(seq)
+        by = None
+        with contextlib.suppress(GatewayError):
+            later = self.gateway.log(after=page.last_seq, limit=1000).entries
+            by = activity.reversal_of(entry, later)
+        self.chats.mark_undone(seq, by)
+        if result is not None:
+            # The local copy follows the messages back at once, and so do their ids.
+            data = entry.data
+            with contextlib.suppress(StoreError):
+                went = activity.moved_in_store(
+                    self.store,
+                    entry.account,
+                    data["destination"],
+                    data["destination_uid_validity"],
+                    data["folder"],
+                    result,
+                    datetime.now(UTC) + older.KEEP_FOR,
+                )
+                for old, new in went.items():
+                    self.chats.message_moved(old, new)
         self._sync_wanted.set()
         return JSONResponse({})
 

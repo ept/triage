@@ -161,6 +161,7 @@ class _ChangeRequest:
     kind: str
     text: str
     state: str = "pending"
+    edited: bool = False
 
 
 class FakeGateway:
@@ -317,12 +318,26 @@ class FakeGateway:
                     uid, message.raw, set(message.flags), message.internal_date
                 )
 
-    def decide_change_request(self, request_id: str, approve: bool) -> None:
-        """Play the part of the user approving or rejecting a change request."""
+    def decide_change_request(
+        self, request_id: str, approve: bool, text: str | None = None
+    ) -> None:
+        """Play the part of the user approving or rejecting a change request.
+
+        With ``text``, they changed the text before they approved it, which a gateway that
+        knows of this tells the app. Without it, this is also what an older gateway says.
+        """
         with self._lock:
             request = self.change_requests[request_id]
             request.state = "approved" if approve else "rejected"
-            self._emit_event({"kind": "change_request", "id": request.id, "state": request.state})
+            event: dict[str, Any] = {
+                "kind": "change_request",
+                "id": request.id,
+                "state": request.state,
+            }
+            if approve and text is not None and text != request.text:
+                request.text, request.edited = text, True
+                event["edited"] = True
+            self._emit_event(event)
 
     def push_coding_event(self, kind: str, text: str, request_id: str | None = None) -> None:
         """Play the part of the wrapper app relaying output of the coding agent."""
@@ -816,7 +831,14 @@ class FakeGateway:
             request = self.change_requests.get(request_id)
             if request is None:
                 raise ApiError("not_found", "unknown change request")
-            return {"id": request.id, "kind": request.kind, "state": request.state}
+            answer: dict[str, Any] = {
+                "id": request.id,
+                "kind": request.kind,
+                "state": request.state,
+            }
+            if request.edited:
+                answer |= {"edited": True, "text": request.text}
+            return answer
 
     def _poll(self, events: list[dict[str, Any]], query: dict[str, str]) -> object:
         after = _query_int(query, "after", 0)

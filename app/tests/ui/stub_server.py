@@ -151,15 +151,18 @@ class StubBackend:
         self.activity = [
             {"seq": 5, "time": TIME, "account": "work", "op": "draft",
              "summary": t("Wrote a draft reply to Kim Placeholder"), "messages": 1,
+             "about": {"from": "", "subject": t("Re: Thesis draft")},
              "undoable": False, "undone": False, "error": None},
             {"seq": 6, "time": TIME, "account": "work", "op": "flags",
              "summary": t("Marked 2 messages as read"), "messages": 2, "undoable": True,
-             "undone": True, "error": None},
+             "about": None, "undone": True, "error": None},
             {"seq": 7, "time": TIME, "account": "work", "op": "move",
              "summary": t("Moved 3 messages from INBOX to Archive"), "messages": 3,
+             "about": {"from": t("Kim Placeholder"), "subject": t("Thesis draft")},
              "undoable": True, "undone": False, "error": None},
             {"seq": 8, "time": TIME, "account": "work", "op": "move",
              "summary": t("Moved 1 message from INBOX to Trash"), "messages": 1,
+             "about": {"from": t("Garden Weekly"), "subject": ""},
              "undoable": False, "undone": False,
              "error": t("the IMAP server refused the command")},
         ]  # fmt: skip
@@ -402,7 +405,9 @@ class StubBackend:
             ],
             "pending_change_requests": sum(r["state"] == "pending" for r in self.change_requests),
             "change_requests": [
-                {"id": r["id"], "state": r["state"]} for r in self.change_requests
+                {"id": r["id"], "state": r["state"]}
+                | ({"edited": True, "text": r["text"]} if r.get("edited") else {})
+                for r in self.change_requests
             ],
             "pending_policy_proposals": int(self.proposal["state"] == "pending"),
         }  # fmt: skip

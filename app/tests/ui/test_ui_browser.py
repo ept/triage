@@ -183,12 +183,16 @@ def test_a_long_job_reports_progress_and_can_be_stopped(ui: Session) -> None:
     # The button that sends a message stops the assistant while it is working.
     button = page.locator("#composer-send")
     expect(button).to_have_text("Stop")
+    # It shows that something is going on, by fading to a lighter shade and back.
+    assert button.evaluate("b => getComputedStyle(b).animationName") == "working"
+    assert button.evaluate("b => getComputedStyle(b).animationIterationCount") == "infinite"
     button.click()
     expect(page.locator(".item-assistant").last).to_contain_text("Stopped, as you asked.")
     assert ("POST", "/api/assistant/stop") in [(m, p) for m, p, _ in ui.backend.requests]
     expect(progress).to_have_count(0)
     expect(button).to_have_text("Send")
     expect(button).to_be_enabled()
+    assert button.evaluate("b => getComputedStyle(b).animationName") == "none"
     expect(page.locator(".item-assistant")).not_to_contain_text("All 40 messages are done.")
     ui.assert_clean()
 
@@ -536,8 +540,15 @@ def test_activity_and_undo(ui: Session) -> None:
     expect(entries.first).to_contain_text("Failed: the IMAP server refused the command")
     expect(entries.first.get_by_role("button", name=re.compile("Undo"))).to_have_count(0)
 
+    # Which message it was is said at once: who it is from and what it is called.
+    expect(entries.first.locator(".entry-about")).to_have_text("Garden Weekly · (no subject)")
     moved = page.locator(".entry", has_text="Moved 3 messages from INBOX to Archive")
-    expect(page.locator(".entry", has_text="Marked 2 messages as read")).to_contain_text("undone")
+    expect(moved.locator(".entry-about")).to_have_text("Kim Placeholder · Thesis draft and 2 more")
+    drafted = page.locator(".entry", has_text="Wrote a draft reply")
+    expect(drafted.locator(".entry-about")).to_have_text("Re: Thesis draft")
+    marked = page.locator(".entry", has_text="Marked 2 messages as read")
+    expect(marked).to_contain_text("undone")
+    expect(marked.locator(".entry-about")).to_have_count(0)
     expect(
         page.locator("#activity-list").get_by_role("button", name=re.compile("Undo"))
     ).to_have_count(1)
@@ -545,6 +556,8 @@ def test_activity_and_undo(ui: Session) -> None:
     expect(moved).to_contain_text("undone")
     expect(moved.get_by_role("button", name=re.compile("Undo"))).to_have_count(0)
     assert ui.backend.seen("POST", "/api/activity/7/undo") == [{}]
+    # The undo is shown at the entry that it undid, and nowhere else.
+    expect(entries).to_have_count(4)
     ui.assert_clean()
 
 
@@ -717,6 +730,30 @@ def test_a_rejected_request_in_the_chat_says_that_nothing_was_sent(ui: Session) 
     expect(request.locator(".state")).to_have_text("rejected")
     expect(request).to_contain_text("It was not sent anywhere.")
     expect(request.locator(".request-outcome")).to_have_count(0)
+    ui.assert_clean()
+
+
+def test_a_request_that_was_changed_before_it_was_approved_shows_what_was_sent(
+    ui: Session,
+) -> None:
+    # The window that asks for the approval lets the user change the text. The chat then
+    # shows the text that went to the coding agent, and says that it was changed.
+    page = ui.open("#chat/1")
+    request = page.locator("#chat-items .change-request")
+    expect(request.locator(".state")).to_have_text("waiting for approval")
+    before = request.locator(".request-text").inner_text()
+    changed = "The search finds nothing for a word with an accent. <b>No names.</b>"
+    assert before != changed
+    ui.backend.change_requests[1].update(state="approved", edited=True, text=changed)
+    expect(request.locator(".state")).to_have_text("approved")
+    expect(request.locator(".request-text")).to_have_text(changed)
+    expect(request).to_contain_text("You changed the text in the Email Triage window")
+    expect(request).to_contain_text("This is what was sent to the coding agent.")
+    expect(request.locator("b")).to_have_count(0)
+    # Under "App changes" too.
+    page.locator("#nav .nav-item[data-view=coding]").click()
+    listed = page.locator("#coding-requests .change-request", has_text="No names.")
+    expect(listed).to_contain_text("You changed the text in the Email Triage window")
     ui.assert_clean()
 
 

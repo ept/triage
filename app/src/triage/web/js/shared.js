@@ -151,7 +151,10 @@ export function changeRequestView(request, outcome) {
     pending:
       "Waiting for your approval in the Email Triage window outside this page. " +
       "It is sent to a remote model only once you approve it there.",
-    approved: "You approved this in the Email Triage window. It was sent to the coding agent.",
+    approved: request.edited
+      ? "You changed the text in the Email Triage window and approved it. This is what was " +
+        "sent to the coding agent."
+      : "You approved this in the Email Triage window. It was sent to the coding agent.",
     rejected: "You rejected this. It was not sent anywhere.",
     expired: "This was not approved in time. It was not sent anywhere.",
   }[request.state];

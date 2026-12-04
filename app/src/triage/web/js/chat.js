@@ -1,7 +1,7 @@
 // The chat view: a conversation with the model that runs on this computer.
 
 import { api } from "./api.js";
-import { onCodingNews, outcomeOf, stateOf } from "./coding.js";
+import { onCodingNews, outcomeOf, sentTextOf, stateOf } from "./coding.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
 import { renderMarkdown } from "./markdown.js";
@@ -75,8 +75,11 @@ function requestCard(request) {
   const state = stateOf(request.id) ?? request.state;
   const awaited = Date.now() - new Date(request.time).getTime() < AWAITED_FOR;
   const outcome = outcomeOf(request.id) ?? (awaited ? null : undefined);
-  const card = changeRequestView({ ...request, state }, outcome);
-  card.dataset.shown = JSON.stringify([state, outcome]);
+  // What was sent, if the user changed the text before they approved it.
+  const sent = sentTextOf(request.id);
+  const shown = sent === undefined ? request : { ...request, text: sent, edited: true };
+  const card = changeRequestView({ ...shown, state }, outcome);
+  card.dataset.shown = JSON.stringify([state, outcome, sent]);
   return card;
 }
 

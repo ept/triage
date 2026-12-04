@@ -78,6 +78,11 @@ def _is_later_question(request: Mapping[str, Any]) -> bool:
     return _asks_for(request, "later")
 
 
+def _is_context_question(request: Mapping[str, Any]) -> bool:
+    """Whether a request asks what the coding agent needs to know of a conversation."""
+    return _asks_for(request, "context")
+
+
 class ScriptedLlm:
     """Answers chat completion requests from a list of prepared replies.
 
@@ -96,7 +101,7 @@ class ScriptedLlm:
         # Before anything else, the assistant asks whether a request is about doing something
         # to every message of a kind. That question is answered from here, not from the
         # script: "no" unless a test says otherwise.
-        self.route: Mapping[str, Any] | str = {"each": False}
+        self.route: Mapping[str, Any] | str | Callable[[dict[str, Any]], Any] = {"each": False}
         self.route_requests: list[dict[str, Any]] = []
         # When the policy is applied to mail that is already there, the assistant first asks
         # whether a rule applies to the message at all. Answered from here too: "yes", so
@@ -115,6 +120,11 @@ class ScriptedLlm:
             "later": [],
         }
         self.later_requests: list[dict[str, Any]] = []
+        # Before a message for the coding agent is passed on from a conversation that went
+        # on before it, the assistant asks what of that conversation the coding agent needs
+        # to know. Answered from here: "nothing", unless a test says otherwise.
+        self.context: Mapping[str, Any] | str = {"context": ""}
+        self.context_requests: list[dict[str, Any]] = []
 
     def handler(self, method: str, path: str, body: bytes) -> FakeResponse:
         if self.loading:
@@ -129,7 +139,8 @@ class ScriptedLlm:
             request = json.loads(body)
             if _is_routing(request):
                 self.route_requests.append(request)
-                route = self.route if isinstance(self.route, str) else json.dumps(self.route)
+                route = self.route(request) if callable(self.route) else self.route
+                route = route if isinstance(route, str) else json.dumps(route)
                 lines = [f"data: {json.dumps(event)}\n\n" for event in _events(route)]
                 lines.append("data: [DONE]\n\n")
                 return FakeResponse(
@@ -149,6 +160,16 @@ class ScriptedLlm:
                 later = self.later(request) if callable(self.later) else self.later
                 later = later if isinstance(later, str) else json.dumps(later)
                 lines = [f"data: {json.dumps(event)}\n\n" for event in _events(later)]
+                lines.append("data: [DONE]\n\n")
+                return FakeResponse(
+                    200, {"content-type": "text/event-stream"}, "".join(lines).encode()
+                )
+            if _is_context_question(request):
+                self.context_requests.append(request)
+                context = (
+                    self.context if isinstance(self.context, str) else json.dumps(self.context)
+                )
+                lines = [f"data: {json.dumps(event)}\n\n" for event in _events(context)]
                 lines.append("data: [DONE]\n\n")
                 return FakeResponse(
                     200, {"content-type": "text/event-stream"}, "".join(lines).encode()

@@ -124,7 +124,10 @@ CREATE TABLE IF NOT EXISTS handles (
     PRIMARY KEY (conversation_id, number),
     UNIQUE (conversation_id, key)
 );
+-- What the user made of a change request before they approved it, if they changed it.
+CREATE TABLE IF NOT EXISTS change_request_edits (id TEXT PRIMARY KEY, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS undone (seq INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS undoing (seq INTEGER PRIMARY KEY, of INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS change_requests (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -333,13 +336,35 @@ class ChatStore:
 
     # -- undo ----------------------------------------------------------------------------
 
-    def mark_undone(self, seq: int) -> None:
+    def mark_undone(self, seq: int, by: int | None = None) -> None:
+        """Remember that the operation ``seq`` was undone, and by which operation if known."""
         with self._lock:
             self._db.execute("INSERT OR IGNORE INTO undone (seq) VALUES (?)", (seq,))
+            if by is not None:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO undoing (seq, of) VALUES (?, ?)", (by, seq)
+                )
 
     def undone(self) -> set[int]:
         with self._lock:
             return {row[0] for row in self._db.execute("SELECT seq FROM undone")}
+
+    def undoing(self) -> dict[int, int]:
+        """For each undone operation whose undoing is known: the operation that undid it."""
+        with self._lock:
+            return {row[1]: row[0] for row in self._db.execute("SELECT seq, of FROM undoing")}
+
+    def message_moved(self, old: MessageKey, new: MessageKey) -> None:
+        """Let the ids that conversations have given a message follow it to its new place.
+
+        "[m3]" then still means the message after it has been moved through this app. A
+        conversation that knows the message at its new place too keeps both ids.
+        """
+        with self._lock:
+            self._db.execute(
+                "UPDATE OR IGNORE handles SET key = ? WHERE key = ?",
+                (encode_key(new), encode_key(old)),
+            )
 
     # -- change requests -----------------------------------------------------------------
 
@@ -352,18 +377,33 @@ class ChatStore:
                 (request_id, kind, text, _epoch_ms(datetime.now(UTC)), state),
             )
 
-    def set_change_request_state(self, request_id: str, state: str) -> None:
+    def set_change_request_state(
+        self, request_id: str, state: str, sent: str | None = None
+    ) -> None:
+        """Note what became of a change request. ``sent`` is the text that went to the coding
+        agent, if the user changed it before they approved it."""
         with self._lock:
             self._db.execute(
                 "UPDATE change_requests SET state = ? WHERE id = ?", (state, request_id)
             )
+            if sent is not None:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO change_request_edits (id, text) VALUES (?, ?)",
+                    (request_id, sent),
+                )
 
     def change_requests(self, limit: int = 50) -> list[dict[str, Any]]:
-        """The most recent change requests, oldest first."""
+        """The most recent change requests, oldest first.
+
+        ``text`` is what was sent, or what waits to be: the text as the user approved it,
+        if they changed it (``edited``), and otherwise as the app submitted it.
+        """
         with self._lock:
             rows = self._db.execute(
-                "SELECT id, kind, text, time, state FROM change_requests "
-                "ORDER BY time DESC, rowid DESC LIMIT ?",
+                "SELECT r.id, r.kind, COALESCE(e.text, r.text), r.time, r.state, "
+                "e.id IS NOT NULL FROM change_requests r "
+                "LEFT JOIN change_request_edits e ON e.id = r.id "
+                "ORDER BY r.time DESC, r.rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [
@@ -373,6 +413,7 @@ class ChatStore:
                 "text": row[2],
                 "time": _from_epoch_ms(row[3]).isoformat(),
                 "state": row[4],
+                "edited": bool(row[5]),
             }
             for row in reversed(rows)
         ]

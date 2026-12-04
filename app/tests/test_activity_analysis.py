@@ -123,6 +123,70 @@ def test_a_message_that_went_somewhere_unrecorded_is_not_followed_further() -> N
     ]
 
 
+def flags(seq: int, uids: list[int], *, add: list[str], remove: list[str]) -> LogEntry:
+    return entry(seq, "flags", folder="INBOX", uid_validity=10, uids=uids, add=add, remove=remove)
+
+
+def test_the_undoing_of_an_entry_is_told_apart_from_what_else_was_done() -> None:
+    log = [
+        move(1, ("INBOX", 10), [(1, 101), (2, 102)]),
+        flags(2, [3], add=["\\Seen"], remove=[]),
+        # The first is moved back, both at once: what the undo of 1 does.
+        move(3, ("Archive", 20), [(102, 8), (101, 7)], to=("INBOX", 10)),
+        # A move back of one of the two is something else.
+        move(4, ("INBOX", 10), [(7, 103), (8, 104)]),
+        move(5, ("Archive", 20), [(103, 9)], to=("INBOX", 10)),
+        flags(6, [3], add=[], remove=["\\Seen"]),
+        # The same change in another account, and one that failed, undo nothing.
+        entry(7, "flags", "home", folder="INBOX", uid_validity=10, uids=[3], add=[],
+              remove=["\\Seen"]),
+        entry(8, "create_folder", folder="Projects"),
+    ]  # fmt: skip
+    assert activity.reversals(log, set()) == set()
+    assert activity.reversals(log, {1}) == {3}
+    assert activity.reversals(log, {1, 2}) == {3, 6}
+    # Nothing after 4 puts both messages back.
+    assert activity.reversals(log, {4}) == set()
+    assert activity.reversal_of(log[0], log[1:]) == 3
+    assert activity.reversal_of(log[3], log[4:]) is None
+    # Where the app has noted which entry undid one, that is the one.
+    assert activity.reversals(log, {2}, {2: 7}) == {7}
+    assert activity.reversals(log, {1, 2}, {2: 7}) == {3, 7}
+
+    # An entry that undoes one is not itself taken for something that was undone later.
+    again = [
+        flags(1, [3], add=["\\Seen"], remove=[]),
+        flags(2, [3], add=[], remove=["\\Seen"]),
+        flags(3, [3], add=["\\Seen"], remove=[]),
+        flags(4, [3], add=[], remove=["\\Seen"]),
+    ]
+    assert activity.reversals(again, {1, 3}) == {2, 4}
+    assert activity.reversals(again, {1}) == {2}
+
+
+def test_the_moves_of_a_log_can_be_followed_from_any_place() -> None:
+    log = [
+        move(1, ("INBOX", 10), [(1, 101), (2, None)]),
+        move(2, ("Archive", 20), [(101, 7)], to=("INBOX", 10)),
+        move(3, ("INBOX", 10), [(7, 102)]),
+    ]
+    moves = activity.onward(log)
+    assert activity.follow("work", Place("INBOX", 10, 1), moves) == [
+        Place("INBOX", 10, 1),
+        Place("Archive", 20, 101),
+        Place("INBOX", 10, 7),
+        Place("Archive", 20, 102),
+    ]
+    assert activity.trails(log[0], moves) == activity.trails(log[0], log[1:])
+    assert activity.follow("home", Place("INBOX", 10, 1), moves) == [Place("INBOX", 10, 1)]
+    # A log that leads round in a circle (which no server produces) is not followed for ever.
+    circle = [
+        move(1, ("INBOX", 10), [(1, 101)]),
+        move(2, ("Archive", 20), [(101, 1)], to=("INBOX", 10)),
+    ]
+    assert len(activity.follow("work", Place("INBOX", 10, 1), circle)) == 2
+
+
 @pytest.mark.parametrize(
     "data",
     [

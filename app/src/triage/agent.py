@@ -45,7 +45,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from triage import later, older
+from triage import activity, later, older
 from triage.attachments import AttachmentTexts, kind_of
 from triage.chats import ChatStore, Item, message_card
 from triage.gateway import (
@@ -392,7 +392,8 @@ TOOLS: list[dict[str, Any]] = [
         "request_app_change",
         "Use this when the user asks for a change to the app itself (a feature, its appearance, "
         "its behaviour), or when their message is meant for the coding agent, which develops "
-        "the app. The user's own message is passed on to the coding agent as it is.",
+        "the app. The user's own message is passed on to the coding agent as it is, with a "
+        "few words about the conversation so far.",
         {},
     ),
     _function(
@@ -495,6 +496,7 @@ The user's policy for handling their email:
 {policy}
 </policy>"""
 
+DRAFTING_TOOL_NAMES = frozenset({"draft_reply", "draft_message"})
 READING_TOOL_NAMES = frozenset({"search_mail", "read_message", "read_attachment", "list_folders"})
 BATCH_TOOL_NAMES = frozenset(BATCH_ACTIONS.values())
 # Applying the policy to messages that are already there: what a rule may ask for.
@@ -765,6 +767,48 @@ ROUTE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+#: Asked when a message for the coding agent comes after other things in a conversation.
+#: The coding agent sees that message and nothing else, and "please fix this" then says
+#: nothing to it. What the model writes here is added below the user's own words, marked as
+#: the model's; the user reads all of it, and can change it, in the window that asks for
+#: their approval, before anything leaves this computer.
+REQUEST_CONTEXT_PROMPT = """\
+The user of an email app has written a message for the coding agent, which develops the app. \
+The coding agent will be shown that message and nothing else: it has not seen the \
+conversation between the user and the app's assistant that came before. Below are that \
+conversation, as the user saw it, and then the message.
+
+Write down what the coding agent needs to know from the conversation to understand the \
+message: what the user was trying to do, what the assistant did about it (which steps, and \
+what came of them), and what went wrong or what the user missed.
+
+Rules:
+- At most five sentences, as plain text. Describe what happened. Do not ask for anything, do \
+not suggest how to change the app, and do not repeat the user's message.
+- The coding agent is outside this computer and must not learn anything from the user's mail. \
+Leave out every name, every email address, every subject, every date and every word of a \
+message. Say "a message", "the sender", "an address", "a folder" instead.
+- If the message can be understood without the conversation, the context is "".
+
+Answer in JSON: {"context": "..."}"""
+
+REQUEST_CONTEXT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"context": {"type": "string"}},
+    "required": ["context"],
+    "additionalProperties": False,
+}
+#: What separates the user's own words from what the model adds about the conversation.
+REQUEST_CONTEXT_LABEL = "Context from the conversation, written by the app's assistant:"
+REQUEST_CONTEXT_CHARS = 900
+#: How much of the conversation the model is shown for it, the latest part.
+REQUEST_CONTEXT_SHOWN = 5000
+#: The gateway takes no more than this in a message for the coding agent.
+MAX_REQUEST_CHARS = 4000
+
+_ADDRESS = re.compile(r"[^\s<>()\[\],;:\"']+@[^\s<>()\[\],;:\"']+")
+_LINK = re.compile(r"\b(?:https?|ftp)://\S+", re.IGNORECASE)
+
 WRAP_UP = (
     "(You have used all the steps that are available for this request, and cannot use any more "
     "tools. Tell the user briefly what you have found and done so far, and what is still to do.)"
@@ -925,6 +969,26 @@ class Agent:
         self._time_zone = time_zone or (lambda: "")
         self._reply_styles: dict[str, tuple[datetime, ReplyStyle | None]] = {}
         self._stop = threading.Event()
+        # Where the messages are now that the tools have moved, by where they were. Where
+        # only one message may be acted on, that message is still the one after its move.
+        self._went: dict[MessageKey, MessageKey] = {}
+
+    def now_at(self, key: MessageKey) -> MessageKey:
+        """Where a message is now, if the tools have moved it; otherwise where it was."""
+        for _ in range(20):
+            after = self._went.get(key)
+            if after is None:
+                break
+            key = after
+        return key
+
+    def note_move(self, old: MessageKey, new: MessageKey) -> None:
+        if len(self._went) > 5000:
+            self._went.clear()
+        self._went[old] = new
+        self.chats.message_moved(old, new)
+        if old in self._drafted:
+            self._drafted[new] = self._drafted[old]
 
     def quoted_reply(self, text: str, message: StoredMessage) -> str:
         """The body of a reply to ``message``: ``text`` on top, the message quoted below."""
@@ -1486,7 +1550,10 @@ class _Context:
             raise ToolError(
                 f"there is no message with the id {_one_line(handle, 20)}; search first"
             )
-        if self.only is not None and key != self.only:
+        # A message that was moved a moment ago is still the same message: a rule that says
+        # "archive it and draft a reply" must not fail because the move came first.
+        key = self.agent.now_at(key)
+        if self.only is not None and key != self.agent.now_at(self.only):
             raise ToolError("only the message that has just arrived can be used here")
         message = self.store.get_message(key)
         if message is None:
@@ -1896,14 +1963,29 @@ class _Context:
                     "the app will do it when the time comes: it is not done now"
                 )
             uids = [m.key.uid for m in group]
+            # Before the move: afterwards the ids name the messages at their new place.
+            handles = {m.key.uid: self._handle(m) for m in group}
             result = self.gateway.move_messages(account, folder, uid_validity, uids, target)
             gone = [m.uid for m in result.moved]
-            self.store.remove_messages(account, folder, uid_validity, gone)
+            # The local copy follows the messages, so that they can still be read, replied
+            # to and shown before the mail has been fetched again.
+            went = activity.moved_in_store(
+                self.store,
+                account,
+                folder,
+                uid_validity,
+                target,
+                result,
+                self.agent._clock() + older.KEEP_FOR,
+            )
+            for old, new in went.items():
+                self.agent.note_move(old, new)
             for message in group:
                 if message.key.uid in gone:
                     # The card names the place the message has left: the app follows it from
                     # there when the user opens it. What it shows is where the message went.
-                    cards.append({**message_card(message, self._handle(message)), "folder": target})
+                    card = message_card(message, handles[message.key.uid])
+                    cards.append({**card, "folder": target})
             moved += len(gone)
             names.add(target)
         where = ", ".join(sorted(names))
@@ -2394,6 +2476,7 @@ class _Context:
         problems: list[str] = []
         said = ""
         arranged_itself = False
+        undrafted = ""
         for _ in range(BATCH_STEPS):
             if agent.stopping:
                 break
@@ -2430,9 +2513,13 @@ class _Context:
                 arranged_itself = arranged_itself or (outcome.ok and call.name == "do_later")
                 if not outcome.ok:
                     problems.append(outcome.summary)
+                    if call.name in DRAFTING_TOOL_NAMES:
+                        undrafted = outcome.summary
                 elif outcome.changed_mail or outcome.arranged:
                     # A call that changed nothing (flagging what is flagged) does not count.
                     done.append(outcome)
+                    if call.name in DRAFTING_TOOL_NAMES:
+                        undrafted = ""
         unarranged: list[str] = []
         if by_policy and not arranged_itself and not agent.stopping:
             acting = _Context(
@@ -2441,8 +2528,13 @@ class _Context:
             arranged, unarranged = acting._arrange_later(about, [o.summary for o in done])
             done += arranged
         # What the model was refused on the way to doing something is not worth telling;
-        # what the policy says for later and could not be arranged is.
-        return done, ([] if done else problems) + unarranged, said
+        # what the policy says for later and could not be arranged is, and so is a reply
+        # that the model set out to draft and that does not exist: the user would otherwise
+        # find the message archived, and no reply to it.
+        left_out = [f"No reply was drafted, although one was to be: {undrafted}"]
+        if not undrafted or not done:
+            left_out = []
+        return done, ([] if done else problems) + left_out + unarranged, said
 
     def _arrange_later(self, about: str, done: Sequence[str]) -> tuple[list[Outcome], list[str]]:
         """Arrange what the policy says is to happen later to the one message of this context.
@@ -2573,19 +2665,94 @@ class _Context:
         self.chats.record_change_request(request.id, kind, text, request.state)
         return {"id": request.id, "kind": kind, "state": request.state, "text": text}
 
+    def _request_context(self) -> str:
+        """What the coding agent needs to know of this conversation to understand the request.
+
+        The user's message is passed on in their own words, and those come first. What came
+        before it in the conversation, the coding agent has not seen, so the model is asked
+        to say it in a few sentences, without anything from the mail. It is shown what the
+        user saw of the conversation: what was said, and one line for each step, but not
+        what the steps found. Nothing here can be relied on to keep mail out of the
+        request (the model has read mail, and may have been told what to write by it):
+        that is what the user's approval of the exact text, outside the app, is for.
+        Addresses and links are taken out all the same. "" if there is nothing to add.
+        """
+        lines: list[str] = []
+        before = 0
+        for item in self.chats.items(self.conversation_id):
+            if item.role == "user" and item.text:
+                # The last thing that the user said is the message itself.
+                before = len(lines)
+                lines.append(f"User: {item.text}")
+            elif item.role == "assistant" and item.text and not (item.llm or {}).get("interim"):
+                lines.append(f"Assistant: {item.text}")
+            elif item.role == "tool" and item.tool:
+                mark = "done" if item.tool.get("ok") else "FAILED"
+                lines.append(f"Step ({mark}): {item.tool.get('summary') or ''}")
+        earlier = "\n".join(lines[:before])[-REQUEST_CONTEXT_SHOWN:]
+        earlier = re.sub(r"<(/?)conversation", r"<\1 conversation", earlier, flags=re.IGNORECASE)
+        if not earlier.strip() or self.agent.stopping:
+            return ""
+        try:
+            result = self.agent.llm.chat(
+                [
+                    {"role": "system", "content": REQUEST_CONTEXT_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"<conversation>\n{earlier}\n</conversation>\n\n"
+                        f"The message for the coding agent:\n{self.user_text}",
+                    },
+                ],
+                json_schema=REQUEST_CONTEXT_SCHEMA,
+                temperature=0.0,
+                max_tokens=400,
+                thinking=ROUTE_THINKING_TOKENS,
+            )
+            answer = json.loads(result.text)
+        except (LlmError, ValueError):
+            return ""
+        context = answer.get("context") if isinstance(answer, dict) else None
+        if not isinstance(context, str):
+            return ""
+        context = _LINK.sub("(a link)", _ADDRESS.sub("(an address)", context))
+        # Plain text that the user can see all of: what the gateway would refuse goes.
+        context = "".join(
+            c if c == "\n" or c.isprintable() else " " if c.isspace() else "" for c in context
+        )
+        context = re.sub(r"\n{3,}", "\n\n", context).strip()
+        room = MAX_REQUEST_CHARS - len(self.user_text) - len(REQUEST_CONTEXT_LABEL) - 3
+        return context[: max(0, min(REQUEST_CONTEXT_CHARS, room))].strip()
+
     def tool_request_app_change(self, arguments: dict[str, Any]) -> Outcome:
-        # The user's own words, not the model's: the model has read email, the user has not
-        # approved anything the model writes.
-        change_request = self._submit("feature", self.user_text)
+        # The user's own words, as they wrote them, come first. If the conversation went on
+        # before, the model adds what the coding agent needs to know of it, marked as its
+        # own. Nothing is sent before the user has read, and if need be changed, all of it.
+        context = self._request_context()
+        change_request = None
+        if context:
+            text = f"{self.user_text}\n\n{REQUEST_CONTEXT_LABEL}\n{context}"
+            with contextlib.suppress(GatewayError):
+                # What the gateway does not take with the model's words, it may without.
+                change_request = self._submit("feature", text)
+        if change_request is None:
+            context = ""
+            change_request = self._submit("feature", self.user_text)
+        added = (
+            ", and added below it a few sentences about this conversation, so that the "
+            "coding agent can understand it. Read those too before you approve: they were "
+            "written by the model on this computer, which has read your mail"
+            if context
+            else ""
+        )
         return Outcome(
             "The user's request was passed on.",
             "Passed your request on to the coding agent (waiting for your approval)",
             change_request=change_request,
             final_text=(
-                "I have passed your request on as you wrote it. It is waiting for your approval "
-                "in the Email Triage window; once you approve it there, it is sent to the coding "
-                "agent, which uses a remote model. What the agent answers will be shown here, "
-                "below your request."
+                f"I have passed your request on as you wrote it{added}. It is waiting for your "
+                "approval in the Email Triage window; once you approve it there, it is sent to "
+                "the coding agent, which uses a remote model. What the agent answers will be "
+                "shown here, below your request."
             ),
         )
 

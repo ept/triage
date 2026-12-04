@@ -12,11 +12,25 @@ import { attempt } from "./shared.js";
 function missingText(missing, shown) {
   if (shown === 0 && missing === 1) {
     return "The message is no longer where this left it: it was moved or deleted since, " +
-      "outside this app, or the mail has not been fetched again yet.";
+      "outside this app.";
   }
   const which = shown === 0 ? "These messages are" : `${missing} more ${missing === 1 ? "is" : "are"}`;
-  return `${which} no longer where this left them: moved or deleted since, outside this app, ` +
-    "or the mail has not been fetched again yet.";
+  return `${which} no longer where this left them: moved or deleted since, outside this app.`;
+}
+
+/**
+ * Which message an operation was about, in a line: who it is from and what it is called.
+ * Of several messages, the first, and how many more there are.
+ */
+function aboutLine(entry) {
+  const about = entry.about;
+  if (!about) return null;
+  const more = (entry.messages || 1) - 1;
+  return el("div", { class: "entry-about" },
+    about.from ? el("span", { class: "entry-from", text: about.from }) : null,
+    about.from ? " · " : null,
+    el("span", { text: about.subject || "(no subject)" }),
+    more > 0 ? el("span", { class: "hint", text: ` and ${more} more` }) : null);
 }
 
 /**
@@ -88,6 +102,7 @@ function entryView(entry) {
     el("div", { class: "entry-main" },
       el("span", { class: "entry-summary", text: entry.summary || entry.op || "" }),
       actions),
+    aboutLine(entry),
     el("div", { class: "hint entry-meta" },
       [formatTime(entry.time), entry.account].filter(Boolean).join(" · "),
       toggle ? " · " : null,

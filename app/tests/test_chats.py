@@ -87,8 +87,30 @@ def test_handles_are_stable_per_conversation(chats: ChatStore) -> None:
         assert chats.key_for(one.id, bad) is None
 
 
+def test_the_id_of_a_message_follows_it_when_it_is_moved(chats: ChatStore) -> None:
+    one = chats.create()
+    two = chats.create()
+    here = MessageKey("work", "INBOX", 1, 10)
+    there = MessageKey("work", "Archive", 2, 70)
+    other = MessageKey("work", "INBOX", 1, 11)
+    assert chats.handle_for(one.id, here) == "m1"
+    assert chats.handle_for(one.id, other) == "m2"
+    assert chats.handle_for(two.id, other) == "m1"
+    assert chats.handle_for(two.id, here) == "m2"
+    # A conversation that has met the message at its new place already keeps both ids.
+    assert chats.handle_for(two.id, there) == "m3"
+
+    chats.message_moved(here, there)
+    assert chats.key_for(one.id, "m1") == there
+    assert chats.handle_for(one.id, there) == "m1"
+    assert chats.key_for(one.id, "m2") == other
+    assert chats.key_for(two.id, "m2") == here
+    assert chats.key_for(two.id, "m3") == there
+
+
 def test_undone_operations_are_remembered(chats: ChatStore) -> None:
     chats.mark_undone(3)
     chats.mark_undone(3)
-    chats.mark_undone(5)
+    chats.mark_undone(5, by=9)
     assert chats.undone() == {3, 5}
+    assert chats.undoing() == {5: 9}

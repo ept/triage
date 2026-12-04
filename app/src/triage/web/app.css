@@ -9,6 +9,7 @@
   --muted: #646b73;
   --border: #d4d4d4;
   --accent: #2f6f6a;
+  --accent-soft: #5c9c96;
   --accent-text: #ffffff;
   --user: #e3efee;
   --danger: #a4322b;
@@ -33,6 +34,7 @@
     --muted: #9aa2ab;
     --border: #363b42;
     --accent: #5fb3ab;
+    --accent-soft: #3f837c;
     --accent-text: #0e1513;
     --user: #24393a;
     --danger: #f08a80;
@@ -103,6 +105,17 @@ button:disabled { opacity: 0.55; cursor: default; }
 button.small { padding: 0.15rem 0.55rem; font-size: 0.85rem; }
 button.primary, #composer-send, #coding-send, #policy-save {
   background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+}
+
+/* While the assistant works, the button that stops it fades gently to a lighter shade and
+   back, so that it is plain that something is going on. */
+#composer-send.stop:not(:disabled) { animation: working 2.4s ease-in-out infinite; }
+@keyframes working {
+  0%, 100% { background: var(--accent); border-color: var(--accent); }
+  50% { background: var(--accent-soft); border-color: var(--accent-soft); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #composer-send.stop:not(:disabled) { animation: none; }
 }
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -269,6 +282,8 @@ textarea {
 .activity-list .entry { padding: 0.55rem 0.2rem; border-bottom: 1px solid var(--border); }
 .entry-main { display: flex; gap: 0.8rem; align-items: baseline; }
 .entry-summary { flex: 1; overflow-wrap: anywhere; }
+.entry-about { font-size: 0.92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.entry-from { font-weight: 600; }
 .entry-show { font-size: inherit; }
 .entry-messages { margin: 0.4rem 0 0.2rem; }
 .entry-messages .hint { margin: 0.3rem 0 0; }

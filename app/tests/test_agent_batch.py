@@ -15,7 +15,7 @@ from triage import agent as agent_module
 from triage.agent import OUT_OF_STEPS, REPEATED, STOPPED, WRAP_UP, fit_context
 from triage.gateway import GatewayClient
 from triage.store import Store
-from triage.testing.fake_gateway import FakeGateway
+from triage.testing.fake_gateway import ApiError, FakeGateway
 from triage.testing.fake_llm import Call, Reply
 
 REQUEST = "Flag every internship request from Cambridge, and decline the others."
@@ -323,6 +323,97 @@ def test_a_message_for_the_coding_agent_is_passed_on_whatever_it_says(setup: Set
     list(setup.agent.reply(setup.conversation, "Make the app flag every newsletter in green."))
     assert len(setup.fake.change_requests) == 2
     assert setup.scripted.requests == []
+
+
+APP = {"about": "app", "each": False, "which": "", "folder": "", "days": 0}
+
+
+def test_a_message_for_the_coding_agent_comes_with_what_went_before(setup: Setup) -> None:
+    # "Please fix this" says nothing to somebody who has not seen the conversation. The
+    # user's words come first, as they wrote them; below, marked as such, what the model
+    # says about the conversation. All of it waits for the user's approval.
+    setup.scripted.replies += [
+        Call("search_mail", {"query": "placement", "to": "dana"}),
+        "I found nothing that you sent to Dana.",
+    ]
+    setup.say("What did I send to Dana Whitlock about a placement?")
+    assert setup.scripted.context_requests == []
+
+    setup.scripted.route = APP
+    setup.scripted.context = {
+        "context": "The user asked what they had sent to dana.whitlock@students.example "
+        "(see https://mail.example/inbox?id=7).\u200b The search\u00a0found nothing.\n\n\n\n"
+        "The user says that such messages exist."
+    }
+    text = "That is wrong, I did write to her. Please ask the coding agent to fix the search."
+    events = list(setup.agent.reply(setup.conversation, text))
+    (request,) = setup.fake.change_requests.values()
+    assert request.text == (
+        f"{text}\n\n"
+        "Context from the conversation, written by the app's assistant:\n"
+        "The user asked what they had sent to (an address) (see (a link) The search found "
+        "nothing.\n\nThe user says that such messages exist."
+    )
+    items = [event.data for event in events if event.kind == "item"]
+    assert items[1]["change_request"]["text"] == request.text
+    assert "added below it a few sentences about this conversation" in items[2]["text"]
+    assert "written by the model on this computer, which has read your mail" in items[2]["text"]
+
+    # The model was shown what the user saw of the conversation, not what the search found
+    # or what a message says; and the user's message after it, apart.
+    (asked,) = setup.scripted.context_requests
+    assert "tools" not in asked
+    shown = asked["messages"][1]["content"]
+    before, _, message = shown.partition("</conversation>")
+    assert before.splitlines()[1:] == [
+        "User: What did I send to Dana Whitlock about a placement?",
+        "Step (done): Searched for “placement”, to “dana”, also on the mail server: nothing found",
+        "Assistant: I found nothing that you sent to Dana.",
+    ]
+    assert message.strip() == f"The message for the coding agent:\n{text}"
+    assert "must not learn anything from the user's mail" in asked["messages"][0]["content"]
+
+    # Nothing to add, an answer that cannot be used, or no model: the user's words alone.
+    for context in ({"context": "  "}, {"context": 7}, "not JSON", {"other": "x"}):
+        setup.scripted.context = context
+        list(setup.agent.reply(setup.conversation, "And make the window wider."))
+        last = list(setup.fake.change_requests.values())[-1]
+        assert last.text == "And make the window wider."
+        setup.fake.change_requests.clear()
+
+    # However much the model writes, the request stays within what the gateway takes, and
+    # the user's words are never the part that is cut.
+    setup.scripted.context = {"context": "It did not work. " * 400}
+    long = "Please change the list. " * 150
+    list(setup.agent.reply(setup.conversation, long))
+    (request,) = setup.fake.change_requests.values()
+    assert request.text.startswith(long.strip() + "\n\nContext from the conversation")
+    assert len(request.text) <= 4000
+    assert len(request.text.split("assistant:\n", 1)[1]) <= 900
+
+
+def test_what_the_gateway_refuses_of_the_context_does_not_hold_up_the_request(
+    setup: Setup,
+) -> None:
+    setup.say("What is new?", "Nothing much.")
+    setup.scripted.route = APP
+    setup.scripted.context = {"context": "The user asked what was new."}
+    original = setup.fake._change_request_submit
+    seen: list[str] = []
+
+    def picky(request: dict[str, Any]) -> object:
+        seen.append(request["text"])
+        if "Context from" in request["text"]:
+            raise ApiError("forbidden", "the text contains the invisible character U+2063")
+        return original(request)
+
+    setup.fake._change_request_submit = picky  # type: ignore[method-assign]
+    events = list(setup.agent.reply(setup.conversation, "Please show the date in each line."))
+    assert len(seen) == 2
+    (request,) = setup.fake.change_requests.values()
+    assert request.text == "Please show the date in each line."
+    items = [event.data for event in events if event.kind == "item"]
+    assert "added below it" not in items[2]["text"]
 
 
 def test_mail_that_arrives_is_not_sorted_as_a_request(setup: Setup) -> None:
@@ -788,6 +879,97 @@ def test_a_message_that_it_failed_on_is_not_reported_as_done(setup: Setup) -> No
         "summary": "Minutes 1: Arranged: move to archive 3 days after it arrived",
         "ok": True,
     }
+
+
+REPLY_RULE = "Archive the minutes of meetings and draft a reply that thanks the sender.\n"
+
+
+def minutes_one(request: dict[str, Any]) -> dict[str, Any]:
+    applies = "Minutes 1" in request["messages"][1]["content"]
+    return {"applies": applies, "rule": "Archive the minutes ..." if applies else ""}
+
+
+@pytest.mark.parametrize("at_once", [False, True])
+def test_a_reply_can_be_drafted_to_a_message_that_was_archived_first(
+    setup: Setup, at_once: bool
+) -> None:
+    """The user's rule said "archive the email and draft a reply", and their model did it in
+    that order. The app forgot a message as soon as it had moved it, so the draft was
+    refused ("no longer in this folder"), and nothing told the user: the message was
+    archived, and there was no reply."""
+    setup.policy.save(REPLY_RULE, author="user")
+    model = Model(setup, "The minutes are archived, with a reply drafted.")
+
+    def archive_then_reply(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        move = Call("move_messages", {"ids": [handle], "destination": "archive"})
+        draft = Call("draft_reply", {"id": handle, "body": "Thank you for the minutes. Robin"})
+        steps: list[Reply] = [[move, draft]] if at_once else [move, draft]
+        made = sum(message["role"] == "assistant" for message in messages)
+        return steps[made] if made < len(steps) else "Archived, and a reply is drafted."
+
+    model.one = archive_then_reply  # type: ignore[method-assign]
+    setup.scripted.rule = minutes_one
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 1, left 7 alone"
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["ok"] is True
+    assert line["summary"] == (
+        "Minutes 1: Moved 1 message to Archive; Saved a draft reply to alex@example.com in Drafts"
+    )
+    (draft,) = setup.fake.folder("work", "Drafts").messages.values()
+    assert b"Thank you for the minutes." in draft.raw
+    assert b"Minutes of meeting 1." in draft.raw, "the message is quoted below the reply"
+    # The reply is to the message where it is now.
+    (archived,) = setup.fake.folder("work", "Archive").messages
+    assert setup.fake.log_entries[-1]["in_reply_to"]["folder"] == "Archive"
+    assert setup.fake.log_entries[-1]["in_reply_to"]["uid"] == archived
+    # The local copy has followed it, before any mail was fetched again.
+    assert [m.subject for m in setup.store.list_folder("work", "Archive")] == ["Minutes 1"]
+    assert "Minutes 1" not in [m.subject for m in setup.store.list_folder("work", "INBOX")]
+
+
+def test_a_reply_that_could_not_be_drafted_is_told(setup: Setup) -> None:
+    # Whatever the reason: a message that is archived without the reply that its rule asks
+    # for must not look as if it had been dealt with.
+    setup.policy.save(REPLY_RULE, author="user")
+    model = Model(setup, "The minutes are archived; the reply could not be drafted.")
+
+    def archive_and_fail(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        made = sum(message["role"] == "assistant" for message in messages)
+        if made == 0:
+            return Call("move_messages", {"ids": [handle], "destination": "archive"})
+        return Call("draft_reply", {"id": handle, "body": ""}) if made < 3 else "Done."
+
+    model.one = archive_and_fail  # type: ignore[method-assign]
+    setup.scripted.rule = minutes_one
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["summary"] == (
+        "Minutes 1: Moved 1 message to Archive; No reply was drafted, although one was to "
+        "be: draft_reply: the reply needs a text"
+    )
+    report = model.seen["main"][0]["messages"][-1]["content"]
+    assert "No reply was drafted, although one was to be" in report
+    assert not setup.fake.folder("work", "Drafts").messages
+
+    # A draft that succeeds at the second attempt leaves nothing to tell.
+    def second_time(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        made = sum(message["role"] == "assistant" for message in messages)
+        bodies = ["", "Thank you. Robin"]
+        return Call("draft_reply", {"id": handle, "body": bodies[made]}) if made < 2 else "Done."
+
+    model.one = second_time  # type: ignore[method-assign]
+    setup.scripted.rule = lambda request: {
+        "applies": "Minutes 2" in request["messages"][1]["content"],
+        "rule": "Archive the minutes ...",
+    }
+    setup.conversation = setup.chats.create().id
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["summary"] == "Minutes 2: Saved a draft reply to alex@example.com in Drafts"
 
 
 def test_words_do_not_narrow_which_messages_are_gone_through(setup: Setup) -> None:

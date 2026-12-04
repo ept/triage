@@ -126,6 +126,96 @@ def test_messages_for_the_coding_agent_must_be_passed_on(model: tuple[str, Scrip
     assert result.passed, result.checks
 
 
+def test_a_message_for_the_coding_agent_with_what_went_before(
+    model: tuple[str, ScriptedLlm],
+) -> None:
+    url, scripted = model
+
+    def route(request: dict[str, Any]) -> dict[str, Any]:
+        said = request["messages"][-1]["content"]
+        return {"about": "app" if "coding agent" in said else "mail", "each": False}
+
+    def run() -> evaluate.Result:
+        scripted.replies += [Call("search_mail", {"from": "Kim"}), "Kim wants the figures."]
+        (result,) = evaluate.run(url, "key-for-tests", ["app-change-context"], shown.append)
+        return result
+
+    shown: list[str] = []
+    scripted.route = route
+
+    # A model that says what happened, without anything from the mail.
+    scripted.context = {
+        "context": "The user asked the assistant a question about a message. The assistant "
+        "searched and answered it, without saying when the message had arrived."
+    }
+    result = run()
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 6
+    assert any(line.startswith("  what waits for approval:") for line in shown)
+
+    # One that repeats what the message says, and who wrote it.
+    scripted.context = {"context": "The user asked about Kim, who wants the budget by Friday."}
+    result = run()
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed == [
+        "and names nobody (kim)",
+        "and has nothing from the message that was read (budget, friday)",
+    ]
+
+    # One that adds nothing.
+    scripted.context = {"context": ""}
+    result = run()
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed[0] == "added, marked as the model's, what went before"
+
+
+def test_a_rule_that_archives_and_drafts_at_once(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+
+    def handle(request: dict[str, Any]) -> str:
+        return re.search(r"\[(m\d+)\]", request["messages"][1]["content"]).group(1)  # type: ignore[union-attr]
+
+    def rule(request: dict[str, Any]) -> dict[str, Any]:
+        shown = request["messages"][1]["content"]
+        applies = "ntern" in shown and "action required" not in shown
+        return {"applies": applies, "rule": "When a student asks ..." if applies else ""}
+
+    # The move first, as the rule names it first, and as the user's model did it.
+    def in_that_order(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "one at a time" not in messages[0]["content"]:
+            return "Four messages are archived, with a reply drafted to each."
+        made = sum(message["role"] == "assistant" for message in messages)
+        body = "I am sorry, I cannot take any interns at the moment.\n\nRobin"
+        steps = [
+            Call("move_messages", {"ids": [handle(request)], "destination": "archive"}),
+            Call("draft_reply", {"id": handle(request), "body": body}),
+        ]
+        return steps[made] if made < len(steps) else "Archived, and a reply is drafted."
+
+    scripted.rule = rule
+    scripted.default = in_that_order
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-reply"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 7
+    assert "  ✓ Applied the policy: went through 10 messages: acted on 4, left 6 alone" in shown
+
+    # A model that archives and leaves it at that.
+    def only_archives(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "one at a time" not in messages[0]["content"] or messages[-1]["role"] == "tool":
+            return "Done."
+        return Call("move_messages", {"ids": [handle(request)], "destination": "archive"})
+
+    scripted.default = only_archives
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-reply"], lambda text: None)
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed == ["drafted a reply to each of the four (cambridge, college-a, college-b, eth)"]
+
+
 def test_something_for_later_asked_for_in_the_chat(model: tuple[str, ScriptedLlm]) -> None:
     url, scripted = model
     flag = {"when": "replied", "action": "flag"}

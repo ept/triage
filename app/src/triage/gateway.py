@@ -264,6 +264,9 @@ class ChangeRequest:
     id: str
     state: str
     kind: str | None = None
+    text: str | None = None
+    """What was sent, if the user changed the text before they approved it (a gateway that
+    does not know of that says nothing)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -820,6 +823,7 @@ class GatewayClient:
             id=_str(payload.get("id"), "id"),
             state=_str(payload.get("state"), "state"),
             kind=_opt_str(payload.get("kind"), "kind"),
+            text=_opt_str(payload.get("text"), "text") if payload.get("edited") is True else None,
         )
 
     def coding_events(self, *, after: int = 0, wait: float = 0) -> EventPage:

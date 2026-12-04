@@ -214,3 +214,41 @@ def look(
         except StoreError as exc:
             looked.problems.append(f"{name}: {exc}")
     return looked
+
+
+def bring(
+    gateway: GatewayClient,
+    store: Store,
+    account: str,
+    folder: str,
+    uid_validity: int,
+    uids: Sequence[int],
+    now: datetime,
+    *,
+    parser: Callable[[bytes], ParsedMessage] = parse_message,
+) -> set[int]:
+    """Fetch these messages of a folder from the mail server into the local copy.
+
+    For messages that the user asks to see and that the local copy does not have: the app
+    moved them to a folder of which only the last months are kept, say, and they are older
+    than that. They are kept for a while, like what a search for older mail brings in.
+    Returns the UIDs that are now there. A folder that is not cached as the server numbers
+    it now gives nothing: the next sync starts it afresh.
+    """
+    state = store.folder(account, folder)
+    if state is None or state.uid_validity != uid_validity:
+        return set()
+    cached = store.cached_flags(account, folder)
+    there = {uid for uid in uids if uid in cached}
+    missing = sorted({uid for uid in uids if uid not in cached})
+    until = now + KEEP_FOR
+    for start in range(0, len(missing), FETCH_AT_ONCE):
+        with gateway.fetch_messages(
+            account, folder, missing[start : start + FETCH_AT_ONCE]
+        ) as stream:
+            stored = [as_stored(message, parser) for message in stream]
+            if stream.uid_validity != uid_validity:
+                break
+        store.add_messages(account, folder, uid_validity, stored, keep_until=until)
+        there.update(message.uid for message in stored)
+    return there

@@ -20,6 +20,8 @@ let lastKind = null;
 let polling = null; // AbortController of the running long poll
 // Request id -> its state ("pending", "approved", ...), as far as the backend has said.
 const states = new Map();
+// Request id -> its text as the user sent it, for those that they changed before approving.
+const sent = new Map();
 // Request id -> what the agent has made of it so far (see `outcomeOf`).
 const outcomes = new Map();
 const listeners = new Set();
@@ -32,6 +34,19 @@ export function onCodingNews(listener) {
 /** The state of a request, or undefined if the backend has not mentioned it (yet). */
 export function stateOf(id) {
   return states.get(id);
+}
+
+/**
+ * The text of a request as it was sent, if the user changed it in the window that asked for
+ * their approval; otherwise undefined, and what the app submitted is what was sent.
+ */
+export function sentTextOf(id) {
+  return sent.get(id);
+}
+
+function noteRequest(request) {
+  states.set(request.id, request.state);
+  if (request.edited === true && typeof request.text === "string") sent.set(request.id, request.text);
 }
 
 /**
@@ -110,7 +125,7 @@ function apply(result) {
     if (typeof event.seq === "number") lastSeq = event.seq;
   }
   if (typeof result.last_seq === "number" && result.last_seq > lastSeq) lastSeq = result.last_seq;
-  for (const request of result.requests || []) states.set(request.id, request.state);
+  for (const request of result.requests || []) noteRequest(request);
   renderRequests(result.requests);
   updateForm();
   for (const listener of listeners) listener();
@@ -150,7 +165,7 @@ export function noteRequestStates(requests) {
   let news = false;
   for (const request of requests || []) {
     if (states.get(request.id) !== request.state) news = true;
-    states.set(request.id, request.state);
+    noteRequest(request);
   }
   // The list of requests in the view comes with the agent's output.
   if (news) refreshCoding();

@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from triage.gateway import GatewayClient, LogEntry
+from triage.gateway import GatewayClient, LogEntry, MoveResult
+from triage.store import MessageKey, Store
 
 
 class UndoError(Exception):
@@ -93,64 +95,75 @@ def _moves(entry: LogEntry) -> Iterable[tuple[Place | None, Place | None]]:
         )
 
 
-def trails(entry: LogEntry, later: Iterable[LogEntry]) -> list[list[Place]]:
+#: Where each move that was made through this app took a message, by account and by the
+#: place that the message left. A UID is never given to a second message in the same folder,
+#: so a place is left at most once.
+Onward = dict[tuple[str, Place], Place]
+
+#: No message has been moved this often; a log that says otherwise is not followed for ever.
+_MAX_TRAIL = 200
+
+
+def onward(log: Iterable[LogEntry]) -> Onward:
+    """Where the moves in these entries of the log took each message."""
+    result: Onward = {}
+    for entry in log:
+        if entry.op != "move":
+            continue
+        for before, after in _moves(entry):
+            if before is not None and after is not None:
+                result[(entry.account, before)] = after
+    return result
+
+
+def _follow(account: str, trail: list[Place], moves: Onward) -> list[Place]:
+    while trail and len(trail) < _MAX_TRAIL:
+        after = moves.get((account, trail[-1]))
+        if after is None or after in trail:
+            break
+        trail.append(after)
+    return trail
+
+
+def trails(entry: LogEntry, later: Iterable[LogEntry] | Onward) -> list[list[Place]]:
     """For each message of an operation, the places it has been since, the latest last.
 
-    ``later`` are the entries of the log after this one, in order: a message that was moved
-    again through this app (or moved back, by an undo) is followed to where it went. A trail
-    begins where the message was before the operation. The mail is fetched a moment after an
-    operation, and until then the app knows the message only at its old place.
+    ``later`` are the entries of the log after this one, or what :func:`onward` makes of
+    the log: a message that was moved again through this app (or moved back, by an undo) is
+    followed to where it went. A trail begins where the message was before the operation.
+    The mail is fetched a moment after an operation, and until then the app may know the
+    message only at its old place.
 
     What cannot be followed is what happened outside this app: a message that was moved or
     deleted in a mail program is simply no longer at the end of its trail. A UID is never
     given to a second message in the same folder, so whatever is found at a place on a trail
     is the message.
     """
+    moves = later if isinstance(later, dict) else onward(later)
     result: list[list[Place]] = []
-    # Whose trail ends at a place. A message that went somewhere unrecorded is in nobody's.
-    last: dict[Place, int] = {}
     if entry.op == "move":
         for before, after in _moves(entry):
-            if after is not None:
-                last[after] = len(result)
-            result.append([place for place in (before, after) if place is not None])
+            trail = [place for place in (before, after) if place is not None]
+            # Without the place that the message went to, there is nothing to follow.
+            result.append(trail if after is None else _follow(entry.account, trail, moves))
     elif entry.op == "flags":
         data = entry.data
         uids = data.get("uids")
         for uid in uids if isinstance(uids, list) else []:
             place = _place(data.get("folder"), data.get("uid_validity"), uid)
-            if place is not None:
-                last[place] = len(result)
-            result.append([] if place is None else [place])
-    for other in later:
-        if other.op != "move" or other.account != entry.account or not last:
-            continue
-        for before, after in _moves(other):
-            index = last.pop(before, None) if before is not None else None
-            if index is None or after is None:
-                continue
-            result[index].append(after)
-            last[after] = index
+            result.append([] if place is None else _follow(entry.account, [place], moves))
     return result
 
 
-def follow(account: str, place: Place, log: Iterable[LogEntry]) -> list[Place]:
+def follow(account: str, place: Place, log: Iterable[LogEntry] | Onward) -> list[Place]:
     """The places a message has been, the latest last, starting from one where it once was.
 
-    ``log`` is the operation log, in order. Like :func:`trails`, this follows only the moves
-    made through this app. A link to a message names the place where the message was when
-    the link was made; this is how such a link still finds the message after, say, the
-    policy has moved it to the trash.
+    ``log`` is the operation log, in order, or what :func:`onward` makes of it. Like
+    :func:`trails`, this follows only the moves made through this app. A link to a message
+    names the place where the message was when the link was made; this is how such a link
+    still finds the message after, say, the policy has moved it to the trash.
     """
-    trail = [place]
-    for entry in log:
-        if entry.op != "move" or entry.account != account:
-            continue
-        for before, after in _moves(entry):
-            if before == trail[-1] and after is not None:
-                trail.append(after)
-                break
-    return trail
+    return _follow(account, [place], log if isinstance(log, dict) else onward(log))
 
 
 def _moved_pairs(data: Mapping[str, Any]) -> list[tuple[int, int]] | None:
@@ -181,31 +194,133 @@ def undoable(entry: LogEntry) -> bool:
     return False
 
 
-def undo(gateway: GatewayClient, entry: LogEntry) -> None:
-    """Reverse an operation. The reversal is itself an operation, and appears in the log.
+def undo(gateway: GatewayClient, entry: LogEntry) -> MoveResult | None:
+    """Reverse an operation. The reversal is itself an operation in the gateway's log.
 
     Flag changes are reversed by applying the opposite change. The log does not record which
     flags a message had before, so a flag that was "removed" from a message which did not have
-    it is set by the undo.
+    it is set by the undo. For a move, what the gateway says about the move back is returned
+    (see :func:`moved_in_store`).
     """
     if not undoable(entry):
         raise UndoError("this cannot be undone")
     data = entry.data
     if entry.op == "move":
         pairs = _moved_pairs(data) or []
-        gateway.move_messages(
+        return gateway.move_messages(
             entry.account,
             data["destination"],
             data["destination_uid_validity"],
             [new_uid for _, new_uid in pairs],
             data["folder"],
         )
-    else:
-        gateway.set_flags(
-            entry.account,
-            data["folder"],
-            data["uid_validity"],
-            list(data["uids"]),
-            add=list(data.get("remove") or []),
-            remove=list(data.get("add") or []),
+    gateway.set_flags(
+        entry.account,
+        data["folder"],
+        data["uid_validity"],
+        list(data["uids"]),
+        add=list(data.get("remove") or []),
+        remove=list(data.get("add") or []),
+    )
+    return None
+
+
+def _is_reversal(entry: LogEntry, other: LogEntry) -> bool:
+    """Whether ``other`` is what :func:`undo` does to reverse ``entry``."""
+    if other.op != entry.op or other.account != entry.account or other.data.get("error"):
+        return False
+    data, back = entry.data, other.data
+    if entry.op == "move":
+        pairs = _moved_pairs(data)
+        returned = back.get("moved")
+        return (
+            pairs is not None
+            and back.get("folder") == data.get("destination")
+            and back.get("destination") == data.get("folder")
+            and back.get("uid_validity") == data.get("destination_uid_validity")
+            and isinstance(returned, list)
+            and sorted(
+                pair["uid"]
+                for pair in returned
+                if isinstance(pair, dict) and type(pair.get("uid")) is int
+            )
+            == sorted(new_uid for _, new_uid in pairs)
         )
+    if entry.op == "flags":
+        return (
+            back.get("folder") == data.get("folder")
+            and back.get("uid_validity") == data.get("uid_validity")
+            and sorted(back.get("uids") or []) == sorted(data.get("uids") or [])
+            and sorted(back.get("add") or []) == sorted(data.get("remove") or [])
+            and sorted(back.get("remove") or []) == sorted(data.get("add") or [])
+        )
+    return False
+
+
+def reversal_of(entry: LogEntry, later: Iterable[LogEntry]) -> int | None:
+    """The number of the entry among ``later`` that undoes ``entry``, as :func:`undo` does it."""
+    return next((other.seq for other in later if _is_reversal(entry, other)), None)
+
+
+def reversals(
+    log: Iterable[LogEntry], undone: Iterable[int], known: Mapping[int, int] | None = None
+) -> set[int]:
+    """The entries of the log that are the undoing of an entry that the user has undone.
+
+    The user sees an undo at the entry that it undid, which then says "undone". The move
+    back, or the opposite change of flags, is in the gateway's log like any other operation,
+    and would otherwise stand in the list as something new that was done. ``log`` is in
+    order; ``undone`` are the numbers of the entries that were undone, and ``known`` says
+    for some of them which entry undid them. For the others (undone before the app took
+    note of that), it is the first entry after them that does exactly the opposite.
+    """
+    known = known or {}
+    found = set(known.values())
+    wanted = set(undone) - set(known)
+    waiting: dict[int, LogEntry] = {}
+    for entry in log:
+        if entry.seq in found:
+            continue
+        match = next((seq for seq, first in waiting.items() if _is_reversal(first, entry)), None)
+        if match is not None:
+            del waiting[match]
+            found.add(entry.seq)
+        elif entry.seq in wanted:
+            waiting[entry.seq] = entry
+    return found
+
+
+def moved_in_store(
+    store: Store,
+    account: str,
+    folder: str,
+    uid_validity: int,
+    destination: str,
+    result: MoveResult,
+    keep_until: datetime,
+) -> dict[MessageKey, MessageKey]:
+    """Let the local copy follow a move that the gateway has just carried out.
+
+    Returns where each message that the local copy still has is now, by where it was. The
+    messages are kept in the local copy for a while whatever their age (see
+    ``Store.move_messages``): what this app has moved, the user may want to look at, in the
+    list of what was done, and to move back.
+    """
+    stayed = store.move_messages(
+        account,
+        folder,
+        uid_validity,
+        {message.uid: message.new_uid for message in result.moved},
+        destination,
+        result.destination_uid_validity,
+        keep_until=keep_until,
+    )
+    validity = result.destination_uid_validity
+    if validity is None:
+        return {}
+    return {
+        MessageKey(account, folder, uid_validity, uid): MessageKey(
+            account, destination, validity, new_uid
+        )
+        for uid, new_uid in stayed.items()
+    }

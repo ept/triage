@@ -641,6 +641,32 @@ def test_policy_is_applied_to_a_new_message(setup: Setup) -> None:
     assert items[1]["messages"][0]["folder"] == "Archive"
 
 
+def test_a_new_message_can_be_archived_and_then_replied_to(setup: Setup) -> None:
+    # In the order in which the rule says it. The message that may be acted on is still
+    # that message after its move, and no other.
+    setup.policy.save("Archive invoices and draft a reply that says thank you.", author="user")
+    key = setup.store.search("invoice")[0].key
+    other = setup.store.search("lunch")[0].key
+    assert setup.chats.handle_for(setup.chats.find_or_create("Automatic actions").id, key) == "m1"
+    assert setup.chats.handle_for(setup.chats.find_or_create("Automatic actions").id, other) == "m2"
+    setup.scripted.replies += [
+        Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
+        Call("draft_reply", {"id": "m1", "body": "Thank you."}),
+        Call("draft_reply", {"id": "m2", "body": "Thank you."}),
+        "Archived the invoice and drafted a reply, as the rule about invoices says.",
+    ]
+    assert setup.agent.apply_policy(key) is True
+    automatic = setup.chats.find_or_create("Automatic actions")
+    tools = [i.tool for i in setup.chats.items(automatic.id) if i.tool]
+    assert [(tool["ok"], tool["summary"]) for tool in tools] == [
+        (True, "Moved 1 message to Archive"),
+        (True, "Saved a draft reply to alex@example.com in Drafts"),
+        (False, "draft_reply: only the message that has just arrived can be used here"),
+    ]
+    assert len(setup.fake.accounts["work"].folders["Drafts"].messages) == 1
+    assert setup.fake.log_entries[-1]["in_reply_to"]["folder"] == "Archive"
+
+
 def test_nothing_is_recorded_when_no_rule_applies(setup: Setup) -> None:
     setup.policy.save("Move invoices to the archive.", author="user")
     key = setup.store.search("lunch")[0].key
