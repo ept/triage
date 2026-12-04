@@ -73,6 +73,11 @@ def _is_rule_question(request: Mapping[str, Any]) -> bool:
     return _asks_for(request, "applies")
 
 
+def _is_later_question(request: Mapping[str, Any]) -> bool:
+    """Whether a request is the question what the policy says is to happen to a message later."""
+    return _asks_for(request, "later")
+
+
 class ScriptedLlm:
     """Answers chat completion requests from a list of prepared replies.
 
@@ -102,6 +107,14 @@ class ScriptedLlm:
             "rule": "(a rule of the policy)",
         }
         self.rule_requests: list[dict[str, Any]] = []
+        # After a message has been dealt with under the policy, the assistant asks what the
+        # policy says is to happen to it later. Answered from here as well: "nothing",
+        # unless a test says otherwise.
+        self.later: Mapping[str, Any] | str | Callable[[dict[str, Any]], Any] = {
+            "words": "",
+            "later": [],
+        }
+        self.later_requests: list[dict[str, Any]] = []
 
     def handler(self, method: str, path: str, body: bytes) -> FakeResponse:
         if self.loading:
@@ -127,6 +140,15 @@ class ScriptedLlm:
                 rule = self.rule(request) if callable(self.rule) else self.rule
                 rule = rule if isinstance(rule, str) else json.dumps(rule)
                 lines = [f"data: {json.dumps(event)}\n\n" for event in _events(rule)]
+                lines.append("data: [DONE]\n\n")
+                return FakeResponse(
+                    200, {"content-type": "text/event-stream"}, "".join(lines).encode()
+                )
+            if _is_later_question(request):
+                self.later_requests.append(request)
+                later = self.later(request) if callable(self.later) else self.later
+                later = later if isinstance(later, str) else json.dumps(later)
+                lines = [f"data: {json.dumps(event)}\n\n" for event in _events(later)]
                 lines.append("data: [DONE]\n\n")
                 return FakeResponse(
                     200, {"content-type": "text/event-stream"}, "".join(lines).encode()

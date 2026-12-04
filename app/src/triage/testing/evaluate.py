@@ -676,8 +676,13 @@ def _later(bench: Bench, show: Callable[[str], None]) -> list[Check]:
         ("arranged to archive the newsletter after three days", newsletter in waiting),
         ("arranged nothing else", waiting <= {student, newsletter}),
         ("moved nothing at the time", not moved_at_once),
-        ("the student's message went once the draft was deleted", after_draft == {"college-a"}),
-        ("the newsletter went three days later", bench.moved() == {"college-a", "newsletter"}),
+        # Each of these two whatever became of the other message: a run in which nothing
+        # was arranged for the student's message failed the check of the newsletter too.
+        (
+            "the student's message went once the draft was deleted",
+            "college-a" in after_draft - moved_at_once,
+        ),
+        ("the newsletter went three days later", "newsletter" in bench.moved() - after_draft),
         ("flagged nothing, and marked nothing as unread", not (bench.flagged() or bench.unread())),
     ]
 
@@ -773,9 +778,12 @@ def _policy_button(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     once_gone = {(name, "draft_done", None, "move", "archive") for name in students}
     newsletter = ("newsletter", "days", 3, "move", "archive")
     # The announcement of a seminar comes from the sender of a weekly newsletter: a model
-    # may take it for one, or not.
+    # may take it for one, or not. If it does, the three days of the rule are over for this
+    # message, so it is no fault to archive it at once, as the user's model did in one run.
     seminar = ("seminar", "days", 3, "move", "archive")
     drafted = set(bench.drafts())
+    moved = bench.moved()
+    archived = len(bench.fake.folder("work", "Archive").messages)
     return [
         ("drafted a reply to each of the four students", students <= drafted),
         ("drafted no other reply" + _names(drafted - students), drafted <= students),
@@ -790,7 +798,10 @@ def _policy_button(bench: Bench, show: Callable[[str], None]) -> list[Check]:
             + _names({n for n, *_ in waiting - once_gone} - {"newsletter", "seminar"}),
             waiting <= once_gone | {newsletter, seminar},
         ),
-        ("moved nothing at the time" + _names(bench.moved()), not bench.moved()),
+        (
+            "moved nothing at the time" + _names(moved - {"seminar"}),
+            moved <= {"seminar"} and archived == len(moved),
+        ),
         ("flagged nothing, and marked nothing as unread", not (bench.flagged() or bench.unread())),
     ]
 

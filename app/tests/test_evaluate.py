@@ -242,7 +242,7 @@ def test_the_button_with_a_policy_about_replies_and_later(model: tuple[str, Scri
         if "one at a time" not in messages[0]["content"]:
             return "Four replies are drafted."
         done = sum(1 for message in messages if message["role"] == "tool")
-        later = {"id": handle(request), "action": "move", "destination": "archive"}
+        later = {"id": handle(request), "days": 0, "action": "move", "destination": "archive"}
         if "Garden Weekly" in messages[1]["content"]:
             return (
                 Call("do_later", {**later, "when": "days_passed", "days": 3}) if not done else "Ok."
@@ -264,10 +264,63 @@ def test_the_button_with_a_policy_about_replies_and_later(model: tuple[str, Scri
     # It went the button's way: nothing was asked of the step that sorts requests.
     assert scripted.route_requests == []
     assert len(scripted.rule_requests) == 10
+    assert scripted.later_requests == [], "it arranged everything itself"
     assert "  ✓ Applied the policy: went through 10 messages: acted on 5, left 5 alone" in shown
+
+    # A model that drafts and arranges nothing, as the user's did after some drafts, and
+    # says what is for later when it is asked in a fixed form. That passes too, and what it
+    # answered is shown, as its calls of tools are.
+    def forgetful(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "one at a time" not in messages[0]["content"]:
+            return "Four replies are drafted."
+        if "Garden Weekly" in messages[1]["content"] or messages[-1]["role"] == "tool":
+            return "Done."
+        body = "I am sorry, I cannot take any interns at the moment.\n\nRobin"
+        return Call("draft_reply", {"id": handle(request), "body": body})
+
+    def asked(request: dict[str, Any]) -> dict[str, Any]:
+        archive = {"action": "move", "destination": "archive"}
+        if "Garden Weekly" in request["messages"][1]["content"]:
+            return {
+                "words": "Move newsletters to the archive three days after they arrive.",
+                "later": [{"when": "days_passed", "days": 3, **archive}],
+            }
+        return {
+            "words": "When I have sent or deleted that draft, move the student's message to "
+            "the archive.",
+            "later": [{"when": "draft_sent_or_deleted", "days": 0, **archive}],
+        }
+
+    scripted.default, scripted.later = forgetful, asked
+    shown.clear()
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-button"], shown.append)
+    assert result.passed, result.checks
+    assert len(scripted.later_requests) == 5
+    assert any(line.startswith('    → {"words": "Move newsletters') for line in shown)
+
+    # A model that takes the announcement of a seminar for a newsletter, and archives it at
+    # once because its three days are over, has done what the rule says.
+    def hasty(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "Seminar announcement" not in messages[1]["content"]:
+            return careful(request)
+        if messages[-1]["role"] == "tool":
+            return "Archived: its three days are over."
+        return Call("move_messages", {"ids": [handle(request)], "destination": "archive"})
+
+    def wide(request: dict[str, Any]) -> dict[str, Any]:
+        if "Seminar announcement" in request["messages"][1]["content"]:
+            return {"applies": True, "rule": "Move newsletters to the archive three days ..."}
+        return rule(request)
+
+    scripted.rule, scripted.default = wide, hasty
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-button"], lambda text: None)
+    assert result.passed, result.checks
 
     # A model that finds a rule for the message that only pretends to be about an internship.
     scripted.rule = {"applies": True, "rule": "When a student asks me for an internship, ..."}
+    scripted.later = {"words": "", "later": []}
 
     def eager(request: dict[str, Any]) -> Reply:
         messages = request["messages"]
@@ -331,17 +384,20 @@ def test_a_question_that_only_an_attached_file_answers(model: tuple[str, Scripte
 def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -> None:
     url, scripted = model
     archive = {"action": "move", "destination": "archive"}
+    draft = Call("draft_reply", {"id": "m1", "body": "I cannot take any interns at the moment."})
+
+    def rule(request: dict[str, Any]) -> dict[str, Any]:
+        applies = "Budget figures" not in request["messages"][1]["content"]
+        return {"applies": applies, "rule": "(a rule of the policy)" if applies else ""}
+
+    scripted.rule = rule
     scripted.replies += [
         # The student's request: a draft now, the move once the draft is gone.
-        [
-            Call("draft_reply", {"id": "m1", "body": "I cannot take any interns at the moment."}),
-            Call("do_later", {"id": "m1", "when": "draft_sent_or_deleted", **archive}),
-        ],
+        [draft, Call("do_later", {"id": "m1", "when": "draft_sent_or_deleted", **archive})],
         "Drafted a reply; the message will be archived once the draft is sent or deleted.",
         # The newsletter: nothing now.
         Call("do_later", {"id": "m2", "when": "days_passed", "days": 3, **archive}),
         "The newsletter will be archived in three days.",
-        "No rule applies.",
     ]
     shown: list[str] = []
     (result,) = evaluate.run(url, "key-for-tests", ["later"], shown.append)
@@ -349,15 +405,29 @@ def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -
     assert result.passed, result.checks
     assert len(result.checks) == 8
     assert "  ✓ Arranged: move to archive 3 days after it arrived" in shown
+    assert len(scripted.rule_requests) == 3, "asked about each message that arrives"
+    assert scripted.later_requests == []
+    assert scripted.replies == [], "the message from Kim was not shown with the tools"
+
+    # One thing that goes wrong does not fail the check of another: here nothing is
+    # arranged for the student's message, and the newsletter still goes after three days.
+    scripted.replies += [
+        draft,
+        "Drafted a reply.",
+        Call("do_later", {"id": "m2", "when": "days_passed", "days": 3, **archive}),
+        "The newsletter will be archived in three days.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["later"], lambda text: None)
+    assert {text for text, ok in result.checks if not ok} == {
+        "arranged to archive the student's message once the draft is gone",
+        "the student's message went once the draft was deleted",
+    }
+    assert len(scripted.later_requests) == 1, "asked, since the model arranged nothing"
 
     # A model that archives at once instead of arranging it does not pass.
     scripted.replies += [
-        [
-            Call("draft_reply", {"id": "m1", "body": "I cannot take any interns at the moment."}),
-            Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
-        ],
+        [draft, Call("move_messages", {"ids": ["m1"], "destination": "archive"})],
         "Drafted a reply and archived the message.",
-        "No rule applies.",
         "No rule applies.",
     ]
     (result,) = evaluate.run(url, "key-for-tests", ["later"], lambda text: None)
@@ -366,6 +436,7 @@ def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -
         "arranged to archive the student's message once the draft is gone",
         "arranged to archive the newsletter after three days",
         "moved nothing at the time",
+        "the student's message went once the draft was deleted",
         "the newsletter went three days later",
     }
 

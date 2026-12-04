@@ -612,6 +612,17 @@ def test_policy_is_applied_to_a_new_message(setup: Setup) -> None:
         "draft_reply",
         "do_later",
     }
+    # Before that, it was asked whether a rule applies at all; the message came with the
+    # word that one does.
+    (asked,) = setup.scripted.rule_requests
+    assert "tools" not in asked
+    assert "files attached" not in asked["messages"][0]["content"]
+    assert request["messages"][1]["content"].endswith(
+        "If it says that something is to happen later, arrange that with do_later and do "
+        "not do it now; if it does not, do not use do_later."
+    )
+    # The message has gone from the inbox, so nothing can be arranged for it there.
+    assert setup.scripted.later_requests == []
 
     # What was done is on record, in a conversation of its own.
     automatic = [c for c in setup.chats.conversations() if c.title == "Automatic actions"]
@@ -630,16 +641,52 @@ def test_policy_is_applied_to_a_new_message(setup: Setup) -> None:
 def test_nothing_is_recorded_when_no_rule_applies(setup: Setup) -> None:
     setup.policy.save("Move invoices to the archive.", author="user")
     key = setup.store.search("lunch")[0].key
-    setup.scripted.replies += ["No rule applies."]
+    # The model says so when it is asked, and is then not shown the message with the tools.
+    setup.scripted.rule = {"applies": False, "rule": ""}
     assert setup.agent.apply_policy(key) is False
     automatic = setup.chats.find_or_create("Automatic actions")
     assert setup.chats.items(automatic.id) == []
     assert setup.mail_changed == 0
+    assert len(setup.scripted.rule_requests) == 1
+    assert setup.scripted.requests == []
+
+    # Or it says that one applies, and finds with the tools in hand that none does.
+    setup.scripted.rule = {"applies": True, "rule": "Move invoices to the archive."}
+    setup.scripted.replies += ["No rule applies."]
+    assert setup.agent.apply_policy(key) is False
+    assert setup.chats.items(automatic.id) == []
+    assert len(setup.scripted.requests) == 1
+    assert len(setup.scripted.later_requests) == 1, "it arranged nothing, so it is asked"
 
     # Without a policy the model is not even asked.
     setup.policy.save("", author="user")
     assert setup.agent.apply_policy(key) is False
-    assert len(setup.scripted.requests) == 1
+    assert len(setup.scripted.rule_requests) == 2
+
+
+def test_a_rule_about_what_a_file_says_can_apply_to_a_new_message(setup: Setup) -> None:
+    # Whether a rule applies is asked with the names of the files only. Where the next step
+    # can read them, the model is told so, or such a rule would never apply.
+    setup.policy.save("Flag invoices over 1000 EUR.", author="user")
+    setup.deliver(
+        sender=KIM,
+        subject="This month",
+        text="Attached.\n",
+        attachments=[("invoice.pdf", "application/pdf", make_pdf(["Total due: 1,240 EUR"]))],
+    )
+    setup.sync()
+    key = setup.store.search("month")[0].key
+    setup.scripted.replies += [
+        Call("read_attachment", {"id": "m1", "number": 1}),
+        Call("flag_messages", {"ids": ["m1"], "flagged": True}),
+        "Flagged: the invoice is over 1000 EUR.",
+    ]
+    assert setup.agent.apply_policy(key) is True
+    (asked,) = setup.scripted.rule_requests
+    system = asked["messages"][0]["content"]
+    assert "If in doubt, no rule applies.\n- The message has files attached" in system
+    assert "the file is read in the next step" in system
+    assert "Attachments: 1. invoice.pdf" in asked["messages"][1]["content"]
 
 
 def test_automatic_actions_are_confined_to_the_new_message(setup: Setup) -> None:

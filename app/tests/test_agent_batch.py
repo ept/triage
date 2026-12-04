@@ -567,10 +567,11 @@ def test_a_message_that_no_rule_applies_to_is_never_shown_with_the_tools(setup: 
         assert "Minutes" in shown
         assert "Delete the minutes of meetings." not in shown
         assert shown.endswith(
-            "The policy has a rule about a message like this one. Carry out all that the "
-            "policy says about it: do now what it says to do now, and arrange with do_later "
-            "what it says is to happen later."
+            "If it says that something is to happen later, arrange that with do_later and do "
+            "not do it now; if it does not, do not use do_later."
         )
+    # The messages that were deleted have left the inbox: nothing is asked about later.
+    assert setup.scripted.later_requests == []
 
 
 @pytest.mark.parametrize(
@@ -651,8 +652,14 @@ def test_without_a_policy_there_is_nothing_to_apply(setup: Setup) -> None:
     assert "or set apply_policy" in total(events)
 
 
+def minutes_only(request: dict[str, Any]) -> dict[str, Any]:
+    applies = "Minutes" in request["messages"][1]["content"]
+    return {"applies": applies, "rule": "(the rule about minutes)" if applies else ""}
+
+
 def test_a_rule_about_later_is_arranged_when_the_policy_is_applied(setup: Setup) -> None:
-    setup.policy.save("Move the minutes of meetings to the archive after 3 days.\n", author="user")
+    rule = "Move the minutes of meetings to the archive after 3 days."
+    setup.policy.save(f"{rule}\n", author="user")
     model = Model(setup, "Arranged.")
 
     def later_rule(messages: list[dict[str, Any]]) -> Reply:
@@ -660,12 +667,11 @@ def test_a_rule_about_later_is_arranged_when_the_policy_is_applied(setup: Setup)
         handle = re.search(r"\[(m\d+)\]", shown).group(1)  # type: ignore[union-attr]
         if messages[-1]["role"] == "tool":
             return "Arranged, as the rule about minutes says."
-        if "Minutes" not in shown:
-            return "No rule applies."
         archive = {"action": "move", "destination": "archive"}
         return Call("do_later", {"id": handle, "when": "days_passed", "days": 3, **archive})
 
     model.one = later_rule  # type: ignore[method-assign]
+    setup.scripted.rule = minutes_only
     setup.scripted.route = POLICY_ROUTE
     events = setup.say(POLICY_REQUEST)
     waiting = setup.later.waiting()
@@ -676,7 +682,60 @@ def test_a_rule_about_later_is_arranged_when_the_policy_is_applied(setup: Setup)
     assert len(setup.fake.folder("work", "INBOX").messages) == 8, "nothing was moved now"
     assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
     report = model.seen["main"][0]["messages"][-1]["content"]
-    assert "No rule applies" not in report, "a message that fits no rule is not reported on"
+    assert "| Arranged: move to archive 3 days after it arrived" in report
+    assert setup.scripted.later_requests == [], "the model arranged it itself"
+
+    # A model that does not use the tool is asked, in a fixed form, for each message that a
+    # rule applies to; what it lists is arranged for it.
+    for arrangement in waiting:
+        setup.later.close_one(arrangement.id, "cancelled", "to try it again", setup.now)
+    model.one = lambda messages: "There is nothing to do now."  # type: ignore[method-assign]
+    setup.scripted.later = {
+        "words": rule,
+        "later": [{"when": "days_passed", "days": 3, "action": "move", "destination": "archive"}],
+    }
+    setup.conversation = setup.chats.create().id
+    model.seen["main"].clear()
+    events = setup.say(POLICY_REQUEST)
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+    assert len(setup.later.waiting()) == 5
+    assert {a.origin for a in setup.later.waiting()} == {"chat"}
+    assert len(setup.scripted.later_requests) == 5
+    assert all("Minutes" in r["messages"][1]["content"] for r in setup.scripted.later_requests)
+
+
+def test_what_cannot_be_arranged_is_told_also_where_something_was_done(setup: Setup) -> None:
+    # A rule of two parts: flag now, archive later. The model flags, arranges nothing, and
+    # then gives no usable number of days in the form.
+    setup.policy.save("Flag minutes, and archive them after some days.\n", author="user")
+    model = Model(setup, "The minutes are flagged; the rest could not be arranged.")
+
+    def flag(messages: list[dict[str, Any]]) -> Reply:
+        if messages[-1]["role"] == "tool":
+            return "Flagged."
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        return Call("flag_messages", {"ids": [handle], "flagged": True})
+
+    model.one = flag  # type: ignore[method-assign]
+    setup.scripted.rule = lambda request: {
+        "applies": "Minutes 1" in request["messages"][1]["content"],
+        "rule": "Flag minutes, ...",
+    }
+    setup.scripted.later = {
+        "words": "archive them after some days",
+        "later": [{"when": "days_passed", "days": 0, "action": "move", "destination": "archive"}],
+    }
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 1, left 7 alone"
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["ok"] is True
+    assert line["summary"].startswith(
+        "Minutes 1: Marked 1 message as flagged; What the policy says for later could not be "
+        "arranged: days_passed needs days: a number from 1 to 365."
+    )
+    asked = setup.scripted.later_requests[0]["messages"][1]["content"]
+    assert asked.endswith("Done to this message so far: Marked 1 message as flagged")
+    assert not setup.agent.later.waiting()
 
 
 def test_a_message_that_it_failed_on_is_not_reported_as_done(setup: Setup) -> None:
@@ -711,6 +770,52 @@ def test_a_message_that_it_failed_on_is_not_reported_as_done(setup: Setup) -> No
     assert "| FAILED, nothing was done to this message: do_later: days_passed needs" in report
     assert "will be archived" not in report
     assert not setup.agent.later.waiting()
+    # It arranged nothing, so it was asked in a fixed form as well (and listed nothing).
+    assert len(setup.scripted.later_requests) == 1
+
+    # Asked that way, it gets it right: the message then counts as dealt with, and what it
+    # was refused before is not told.
+    setup.scripted.later = {
+        "words": "Archive minutes three days after they arrive.",
+        "later": [{"when": "days_passed", "days": 3, "action": "move", "destination": "archive"}],
+    }
+    setup.conversation = setup.chats.create().id
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 1, left 7 alone"
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line == {
+        "name": "process_messages",
+        "summary": "Minutes 1: Arranged: move to archive 3 days after it arrived",
+        "ok": True,
+    }
+
+
+def test_words_do_not_narrow_which_messages_are_gone_through(setup: Setup) -> None:
+    # Asked for every student who wants an internship, the user's model called the tool
+    # itself and added a word to look for; three of seven such messages had the word. The
+    # tool has no such filter any more, and one that is sent all the same is not used.
+    model = Model(
+        setup,
+        Call(
+            "process_messages",
+            {
+                "matching": MATCHING,
+                "instruction": REQUEST,
+                "query": "internship",
+                "folder": "INBOX",
+            },
+        ),
+    )
+    setup.scripted.route = {"each": False}
+    events = setup.say(REQUEST)
+    assert total(events).startswith("Went through 8 messages")
+    assert len(model.seen["one"]) > 0
+    (tool,) = [
+        t for t in model.seen["main"][0]["tools"] if t["function"]["name"] == "process_messages"
+    ]
+    properties = tool["function"]["parameters"]["properties"]
+    assert "query" not in properties
+    assert {"matching", "folder", "from", "to", "days", "ids"} <= set(properties)
 
 
 def test_the_user_can_stop_a_long_job(setup: Setup) -> None:
