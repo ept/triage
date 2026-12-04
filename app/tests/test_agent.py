@@ -466,6 +466,42 @@ def test_search_filters(setup: Setup) -> None:
     assert "work: INBOX (inbox) — 3 messages, 3 unread" in results[3]
 
 
+def test_a_search_finds_what_the_user_sent_to_someone(setup: Setup) -> None:
+    # The user asked what they had sent to an address. Their model gave the address as the
+    # sender, with no words; nothing was found, and the conversation said: Searched for “”.
+    setup.deliver(
+        "Sent",
+        sender=USER,
+        to=[("Sam Okafor", "sam.okafor@example.org")],
+        subject="Room for the workshop",
+        text="Could you book the large room?\n",
+    )
+    setup.sync()
+    events = setup.say(
+        "What have I sent to sam.okafor@example.org?",
+        Call("search_mail", {"query": "", "from": "sam.okafor@example.org"}),
+        Call("search_mail", {"to": "sam.okafor@example.org"}),
+        Call("search_mail", {"to": "okafor", "folder": "inbox", "days": 7, "unread_only": True}),
+        Call("search_mail", {"query": "zeppelin", "from": "alex", "needs_reply": True}),
+        "One message.",
+    )
+    results = [m["content"] for m in setup.scripted.last_messages() if m["role"] == "tool"]
+    assert results[0].startswith("No messages found. “from” finds only what that person wrote")
+    assert "search again with “to”" in results[0]
+    assert results[1].startswith("1 message found")
+    assert "Room for the workshop" in results[1]
+    steps = [e.data["tool"]["summary"] for e in events if e.kind == "item" and e.data.get("tool")]
+    assert steps == [
+        "Searched for mail from “sam.okafor@example.org”: nothing found",
+        "Searched for mail to “sam.okafor@example.org”: 1 message",
+        "Searched for mail to “okafor”, in INBOX, unread, of the last 7 days: nothing found",
+        "Searched for “zeppelin”, from “alex”, needing a reply: nothing found",
+    ]
+    for name in ("search_mail", "process_messages"):
+        (tool,) = [t for t in TOOLS if t["function"]["name"] == name]
+        assert "to" in tool["function"]["parameters"]["properties"]
+
+
 def test_a_search_gives_the_newest_first_unless_asked_for_the_best(setup: Setup) -> None:
     # A real model that was asked about "the newest newsletter" searched for one result, and
     # took what it got to be the newest. It did so again when the result said that this was

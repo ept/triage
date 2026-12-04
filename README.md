@@ -378,7 +378,7 @@ for it: only the wrapper and the gateway know its key. Quit the wrapper first, o
 model in the "Local model" window, so that two copies of the model are not in memory at once.
 
 It gives the assistant a few tasks (answer a question, answer one from an attached PDF, move
-one message, pass a message on
+one message, find what you sent to someone, pass a message on
 to the coding agent instead of carrying it out, apply a policy with rules about what happens
 later, arrange something for later that is asked for in the chat, apply the policy to the mail
 that is already in the inbox (asked for in the chat, and with the button), deal with every

@@ -187,7 +187,15 @@ TOOLS: list[dict[str, Any]] = [
                 "have the same words.",
             },
             "folder": {"type": "string", "description": "Only this folder, e.g. INBOX"},
-            "from": {"type": "string", "description": "Part of the sender's name or address"},
+            "from": {
+                "type": "string",
+                "description": "Part of the name or address of whoever wrote the message",
+            },
+            "to": {
+                "type": "string",
+                "description": "Part of the name or address of someone the message was sent "
+                "to: for finding what the user sent to somebody",
+            },
             "days": {"type": "integer", "description": "Only messages from the last N days"},
             "unread_only": {"type": "boolean"},
             "flagged_only": {"type": "boolean"},
@@ -342,7 +350,15 @@ TOOLS: list[dict[str, Any]] = [
             "ids": _IDS,
             "query": {"type": "string", "description": "Words to look for; may be empty"},
             "folder": {"type": "string", "description": "Only this folder, e.g. INBOX"},
-            "from": {"type": "string", "description": "Part of the sender's name or address"},
+            "from": {
+                "type": "string",
+                "description": "Part of the name or address of whoever wrote the message",
+            },
+            "to": {
+                "type": "string",
+                "description": "Part of the name or address of someone the message was sent "
+                "to: for finding what the user sent to somebody",
+            },
             "days": {"type": "integer", "description": "Only messages from the last N days"},
             "unread_only": {"type": "boolean"},
             "flagged_only": {"type": "boolean"},
@@ -696,6 +712,36 @@ def neutralise(text: str) -> str:
 def _one_line(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _searched_for(
+    query: str, options: Mapping[str, Any], *, days: object = None, needs_reply: bool = False
+) -> str:
+    """What a search looked for, for the user: the words and every filter that narrowed it.
+
+    A search with a filter and no words was shown as a search for “”, which looked like a
+    fault and hid why nothing was found.
+    """
+    parts = []
+    if query.strip():
+        parts.append(f"“{_one_line(query, 60)}”")
+    if options.get("sender"):
+        parts.append(f"from “{_one_line(options['sender'], 40)}”")
+    if options.get("recipient"):
+        parts.append(f"to “{_one_line(options['recipient'], 40)}”")
+    if options.get("folder"):
+        parts.append(f"in {_one_line(options['folder'], 40)}")
+    if options.get("unread"):
+        parts.append("unread")
+    if options.get("flagged"):
+        parts.append("flagged")
+    if needs_reply:
+        parts.append("needing a reply")
+    if options.get("since") is not None and isinstance(days, int):
+        parts.append(f"of the last {_plural(days, 'day')}")
+    if not parts:
+        return "recent mail"
+    return ", ".join(parts) if query.strip() else "mail " + ", ".join(parts)
 
 
 def _whole_number(value: object) -> int | None:
@@ -1344,12 +1390,14 @@ class _Context:
         )
         folder = arguments.get("folder")
         sender = arguments.get("from")
+        recipient = arguments.get("to")
         return query, {
             "folder": self._folder_name(folder) if isinstance(folder, str) and folder else None,
             "since": since,
             "unread": True if arguments.get("unread_only") is True else None,
             "flagged": True if arguments.get("flagged_only") is True else None,
-            "sender": sender if isinstance(sender, str) and sender else None,
+            "sender": sender if isinstance(sender, str) and sender.strip() else None,
+            "recipient": recipient if isinstance(recipient, str) and recipient.strip() else None,
             # The newest first, as a mail program lists what it finds, unless asked
             # otherwise. The user's model, wanting the newest newsletter, asked for one
             # result, twice: once when the best match came first and nothing said so, and
@@ -1377,10 +1425,17 @@ class _Context:
         more = len(found) > limit
         found = found[:limit]
         best_first = options["order"] == "relevance"
+        what = _searched_for(query, options, days=arguments.get("days"), needs_reply=needs_reply)
         if not found:
-            return Outcome(
-                "No messages found.", f"Searched for “{_one_line(query, 60)}”: nothing found"
-            )
+            content = "No messages found."
+            if options["sender"] and not options["recipient"]:
+                # The user's model looked for what the user had sent to an address by giving
+                # the address as the sender, found nothing, and said that there was nothing.
+                content += (
+                    " “from” finds only what that person wrote: to find what was sent to "
+                    "them, search again with “to”."
+                )
+            return Outcome(content, f"Searched for {what}: nothing found")
         lines = [neutralise(self._line(message)) for message in found]
         content = (
             f"{_plural(len(found), 'message')} found:\n<search-results>\n"
@@ -1399,7 +1454,6 @@ class _Context:
                 "same way returns the same ones: narrow the search, or use process_messages "
                 "to go through all of them."
             )
-        what = f"“{_one_line(query, 60)}”" if query.strip() else "recent mail"
         if best_first:
             what += ", best matches first"
         return Outcome(

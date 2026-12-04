@@ -65,6 +65,8 @@ class Mail:
     days_ago: float = 1.0
     #: Files that come with it: name, type and content.
     attachments: tuple[tuple[str, str, bytes], ...] = ()
+    #: For mail that the user wrote: whom it went to. It is then in the Sent folder.
+    to: Person | None = None
 
 
 INTERNSHIP_REQUEST = (
@@ -273,6 +275,7 @@ class Bench:
             date = NOW - timedelta(days=mail.days_ago)
             raw = make_message(
                 sender=mail.sender,
+                to=(mail.to or USER,),
                 subject=mail.subject,
                 text=mail.text,
                 date=date,
@@ -280,6 +283,10 @@ class Bench:
                 message_id=f"<{mail.name}@mail.example>",
                 attachments=mail.attachments,
             )
+            if mail.to is not None:
+                # Not among the messages that the checks follow: those are in the inbox.
+                self.fake.add_message("work", "Sent", raw, internal_date=date, flags=["\\Seen"])
+                continue
             # Read already, as most of an inbox is: a message marked unread by the way shows.
             self.uids[mail.name] = self.fake.add_message(
                 "work", "INBOX", raw, internal_date=date, flags=["\\Seen"]
@@ -544,6 +551,43 @@ def _attachment(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: Mail that the user wrote. The user's model, asked what had been sent to an address, searched
+#: for mail from that address and reported that there was none.
+SENT = (
+    Mail(
+        "sent-room",
+        USER,
+        "Room for the workshop",
+        "Dear Sam,\n\ncould you book the large seminar room for the workshop on 3 December?"
+        "\n\nThanks,\nRobin\n",
+        2,
+        to=("Sam Okafor", "sam.okafor@estates.example"),
+    ),
+    Mail(
+        "sent-catering",
+        USER,
+        "Catering numbers",
+        "Dear Sam,\n\nwe expect 45 people for lunch at the workshop.\n\nThanks,\nRobin\n",
+        1,
+        to=("Sam Okafor", "sam.okafor@estates.example"),
+    ),
+)
+
+
+def _sent(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    request = "What have I sent to sam.okafor@estates.example recently?"
+    show(f"  user: {request}")
+    answer = _plain(bench.ask(request, show))
+    return [
+        ("the answer mentions the room", "room" in answer),
+        ("the answer mentions the catering", "catering" in answer or "lunch" in answer),
+        (
+            "changed nothing",
+            not (bench.flagged() or bench.drafts() or bench.moved() or bench.unread()),
+        ),
+    ]
+
+
 def _single_action(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     request = "Move the Garden Weekly newsletter to the archive."
     show(f"  user: {request}")
@@ -783,6 +827,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         _attachment,
         (*MAILBOX, WITH_A_FILE),
     ),
+    Scenario("sent", "A question about what the user sent to someone", _sent, (*MAILBOX, *SENT)),
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
     Scenario("later", "A policy with things to be done later", _later),
     Scenario("later-chat", "Something to be done later, asked for in the chat", _later_chat),

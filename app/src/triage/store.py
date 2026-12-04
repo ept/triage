@@ -972,6 +972,7 @@ class Store:
         unread: bool | None = None,
         flagged: bool | None = None,
         sender: str | None = None,
+        recipient: str | None = None,
         has_attachments: bool | None = None,
         order: SearchOrder = "relevance",
         limit: int = 20,
@@ -981,7 +982,8 @@ class Store:
 
         See :func:`fts_query` for the query syntax. With an empty query, the filters alone
         select the messages, newest first. ``sender`` matches a substring of the From header,
-        and the time range is ``since <= timestamp < before``.
+        ``recipient`` one of the To and Cc headers (which is how mail that the user sent to
+        someone is found), and the time range is ``since <= timestamp < before``.
         """
         conditions: list[str] = []
         parameters: list[Any] = []
@@ -1009,6 +1011,9 @@ class Store:
         if sender:
             conditions.append("m.sender LIKE ? ESCAPE '\\'")
             parameters.append(_like(sender))
+        if recipient:
+            conditions.append("m.recipients LIKE ? ESCAPE '\\'")
+            parameters.append(_like(recipient))
         if has_attachments is not None:
             comparison = ">" if has_attachments else "="
             conditions.append(f"json_array_length(m.attachments) {comparison} 0")

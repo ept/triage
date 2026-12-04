@@ -552,7 +552,7 @@ def test_search_syntax(filled: Store) -> None:
 )  # fmt: skip
 def test_search_accepts_any_input(filled: Store, query: str) -> None:
     filled.search(query)
-    filled.search(query, sender=query, account=query, folder=query)
+    filled.search(query, sender=query, recipient=query, account=query, folder=query)
     assert len(filled.search("lighthouse")) == 5  # and nothing was damaged
 
 
@@ -587,6 +587,9 @@ def test_search_filters(filled: Store) -> None:
     assert find(sender="Placeholder") == [2, 1]
     assert find(sender="%") == []
     assert find(sender="_") == []
+    assert find(recipient="kim") == [4]  # Cc counts as a recipient
+    assert find(recipient="KIM@EXAMPLE.NET") == [4]
+    assert find(recipient="%") == []
     assert find(since=T0 + timedelta(days=2)) == [4, 3, 2]
     assert find(before=T0 + timedelta(days=2)) == [1]
     assert find(since=T0 + timedelta(days=2), before=T0 + timedelta(days=4)) == [3, 2]
@@ -597,6 +600,11 @@ def test_search_filters(filled: Store) -> None:
     combined = filled.search("lighthouse", account="work", sender="kim", unread=True)
     assert uids(combined) == [("work", "INBOX", 2)]
     assert len(filled.search("")) == 6
+    # What the user sent to someone has the user as its sender, and is found by its recipient.
+    assert uids(filled.search("", sender="kim@example.net", folder="Sent")) == []
+    assert uids(filled.search("", recipient="kim@example.net", folder="Sent")) == [
+        ("work", "Sent", 1)
+    ]
 
 
 # -- conversations ---------------------------------------------------------------------------

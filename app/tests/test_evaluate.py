@@ -82,6 +82,28 @@ def test_a_model_that_does_something_else_fails(model: tuple[str, ScriptedLlm]) 
     }
 
 
+def test_a_question_about_what_the_user_sent(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    # As the user's model did: the address as the sender, and then "nothing".
+    scripted.replies += [
+        Call("search_mail", {"query": "", "from": "sam.okafor@estates.example"}),
+        "You have not sent anything to that address.",
+    ]
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["sent"], shown.append)
+    assert not result.passed
+    assert "  ✓ Searched for mail from “sam.okafor@estates.example”: nothing found" in shown
+
+    scripted.replies += [
+        Call("search_mail", {"to": "sam.okafor@estates.example"}),
+        "Two messages: one about the room for the workshop, one about the catering numbers.",
+    ]
+    shown.clear()
+    (result,) = evaluate.run(url, "key-for-tests", ["sent"], shown.append)
+    assert result.passed, result.checks
+    assert "  ✓ Searched for mail to “sam.okafor@estates.example”: 2 messages" in shown
+
+
 def test_messages_for_the_coding_agent_must_be_passed_on(model: tuple[str, ScriptedLlm]) -> None:
     url, scripted = model
     # The first is passed on; the second the model carries out itself, as a real one did.
