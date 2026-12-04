@@ -9,7 +9,8 @@
 ;;     of sending something), and no port to listen on. The server listens on a Unix socket,
 ;;     which only programs on this machine can reach, and only the user's;
 ;;   * no talking to the system's services, apart from the one that compiles programs for
-;;     the GPU: other services do things for whoever asks (one of them opened an address in
+;;     the GPU and the one that makes the user's own directory for temporary files and
+;;     caches: other services do things for whoever asks (one of them opened an address in
 ;;     the browser for a program in this sandbox, before it was refused);
 ;;   * no asking the system to open an address or a file in another program, and no sending
 ;;     of events, notifications or signals to other programs;
@@ -44,20 +45,43 @@
 (allow network-bind (literal (param "SOCKET")))
 (allow network-inbound (literal (param "SOCKET")))
 
-;; --- System services: none but the compiler for the GPU, without which the server does not
-;; start ("Unable to reach MTLCompilerService"). With that one allowed and every other lookup
-;; refused, the server started, answered, and was as fast as with everything allowed (macOS
-;; 27.2, llama.cpp build 12774; a few minutes, not days). It asks for these as well, and is
-;; refused them without any visible effect:
+;; --- System services: two.
+;;
+;; The compiler for the GPU, without which the server does not start ("Unable to reach
+;; MTLCompilerService"). With that one allowed and every other lookup refused, the server
+;; started, answered, and was as fast as with everything allowed (macOS 27.2, llama.cpp build
+;; 12774; a few minutes, not days).
+;;
+;; And `com.apple.bsd.dirhelper`. Without it, every start of the server paused for seven to
+;; eight seconds before it loaded the model (macOS 27.2.1, five starts), waiting for the
+;; compiler above: Metal keeps what it has compiled in the user's directory for caches (the
+;; one that `getconf DARWIN_USER_CACHE_DIR` names, under /private/var/folders), cannot find
+;; that directory in this sandbox, and so compiles everything again at each start. With this
+;; one name allowed the pause was 0.08 seconds. `dirhelper` is the system's program that
+;; makes a user's directories under /private/var/folders when they are missing; in the last
+;; version whose source Apple published (system_cmds 597, Libc 997) it has two calls, takes
+;; nothing from its caller but the caller's identity, and answers with success or failure.
+;; It runs as root, so it is one more program of the system that a compromised server could
+;; try to attack; and the server now leaves files of Metal's behind between starts, in a
+;; place that it was allowed to write to all along. That it is this directory which makes
+;; the difference is concluded from where the server waits (in Metal, for its compiler) and
+;; from what Chromium's profile for its GPU process says about the same two names; nobody
+;; has looked at the files.
+;;
+;; The server asks for these as well, and is refused them:
 ;;
 ;;   com.apple.system.notification_center      com.apple.system.opendirectoryd.libinfo
 ;;   com.apple.logd                            com.apple.system.opendirectoryd.membership
 ;;   com.apple.CoreServices.coreservicesd      com.apple.DiskArbitration.diskarbitrationd
 ;;   com.apple.tccd.system                     com.apple.diagnosticd
 ;;   com.apple.windowserver.active             com.apple.analyticsd
-;;   com.apple.bsd.dirhelper
 ;;
-;; None of them is allowed, because none was shown to be needed, and several act for their
+;; Nine of them make no difference to the pause, tried one at a time. The tenth,
+;; `opendirectoryd.membership`, takes the pause away as `dirhelper` does (0.07 seconds), each
+;; without the other; it is the one refused, because it answers questions about the user
+;; accounts of this machine, and may ask a directory server in the network.
+;;
+;; None of the ten is allowed, because none was shown to be needed, and several act for their
 ;; caller outside the sandbox: `analyticsd` collects reports that are sent to Apple,
 ;; `diskarbitrationd` unmounts disks, `notification_center` passes values to any program that
 ;; listens, the directory services may ask a server in the network about a name. If a later
@@ -67,6 +91,7 @@
 ;; A later rule wins over an earlier one, so the order matters.
 (deny mach-lookup)
 (allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
+(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))
 (deny mach-register)
 
 ;; --- Other programs: nothing may be opened in them, and nothing sent to them. Launch

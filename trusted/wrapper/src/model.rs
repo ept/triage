@@ -1010,8 +1010,9 @@ mod tests {
         // Nothing is opened in other programs.
         assert!(PROFILE.contains("(deny lsopen)"));
         assert!(PROFILE.contains("(deny appleevent-send)"));
-        // Of the system's services, only the compiler for the GPU can be reached. A later
-        // rule wins, so the refusal has to come before the one exception.
+        // Of the system's services, only the compiler for the GPU and the maker of the
+        // user's directory for caches can be reached. A later rule wins, so the refusal has
+        // to come before the exceptions.
         let lookups: Vec<&str> = PROFILE
             .lines()
             .filter(|line| line.contains("mach-lookup") && !line.starts_with(";;"))
@@ -1020,10 +1021,11 @@ mod tests {
             lookups,
             [
                 "(deny mach-lookup)",
-                "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))"
+                "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))",
+                "(allow mach-lookup (global-name \"com.apple.bsd.dirhelper\"))"
             ]
         );
-        assert!(!PROFILE.contains("global-name"));
+        assert_eq!(PROFILE.matches("global-name").count(), 1);
         assert!(PROFILE.contains("(deny file-write*)"));
         assert!(PROFILE.contains("(deny file-read* (subpath \"/Users\"))"));
         // Then the server and its options; the key is not among the arguments.
