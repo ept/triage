@@ -466,10 +466,11 @@ def test_search_filters(setup: Setup) -> None:
     assert "work: INBOX (inbox) — 3 messages, 3 unread" in results[3]
 
 
-def test_a_search_can_ask_for_the_newest_matches_first(setup: Setup) -> None:
+def test_a_search_gives_the_newest_first_unless_asked_for_the_best(setup: Setup) -> None:
     # A real model that was asked about "the newest newsletter" searched for one result, and
-    # took the best match to be the newest. The older message here matches better: the
-    # word is in its subject and from its sender, not only in its text.
+    # took what it got to be the newest. It did so again when the result said that this was
+    # the best match and offered the newest instead. The older message here matches better:
+    # the word is in its subject and from its sender, not only in its text.
     now = datetime.now(UTC)
     setup.deliver(
         sender=("Department Newsletter", "newsletter@example.org"),
@@ -484,29 +485,41 @@ def test_a_search_can_ask_for_the_newest_matches_first(setup: Setup) -> None:
         date=now - timedelta(days=1),
     )
     setup.sync()
-    setup.say(
+    events = setup.say(
         "Which is the newest newsletter?",
         Call("search_mail", {"query": "newsletter", "limit": 1}),
-        Call("search_mail", {"query": "newsletter", "limit": 1, "newest_first": True}),
-        Call("search_mail", {"query": "newsletter", "newest_first": True}),
-        Call("search_mail", {"limit": 1}),
+        Call("search_mail", {"query": "newsletter", "limit": 1, "best_first": True}),
+        Call("search_mail", {"query": "newsletter", "best_first": True}),
+        Call("search_mail", {"limit": 1, "best_first": True}),
         "The one about bulbs.",
     )
     results = [m["content"] for m in setup.scripted.last_messages() if m["role"] == "tool"]
-    assert "seminar on Thursday" in results[0]
-    assert "Ten bulbs" not in results[0]
-    assert "These are the best matches, which need not be the newest" in results[0]
-    assert "search with newest_first" in results[0]
-    assert "Ten bulbs" in results[1]
-    assert "seminar on Thursday" not in results[1]
-    assert "More messages match than are shown here. These are the newest." in results[1]
-    assert results[2].index("Ten bulbs") < results[2].index("seminar on Thursday")
+    assert "Ten bulbs" in results[0]
+    assert "seminar on Thursday" not in results[0]
+    assert (
+        "More messages match than are shown here. These are the newest. Search with "
+        "best_first for the best matches." in results[0]
+    )
+    assert "seminar on Thursday" in results[1]
+    assert "Ten bulbs" not in results[1]
+    assert "These are the best matches, which need not be the newest." in results[1]
+    assert results[2].index("seminar on Thursday") < results[2].index("Ten bulbs")
     assert "More messages match" not in results[2]
-    # Without words to look for, the newest come first anyway.
+    # Without words to look for there is no best match: the newest, whatever is asked for.
     assert "Ten bulbs" in results[3]
-    assert "These are the newest." in results[3]
+    assert results[3].endswith(
+        "These are the newest. Searching again in the same way returns the same ones: "
+        "narrow the search, or use process_messages to go through all of them."
+    )
+    # The conversation says in which order, where it is not the usual one.
+    steps = [e.data["tool"]["summary"] for e in events if e.kind == "item" and e.data.get("tool")]
+    assert steps[:2] == [
+        "Searched for “newsletter”: 1 message (there are more)",
+        "Searched for “newsletter”, best matches first: 1 message (there are more)",
+    ]
     (tool,) = [t for t in TOOLS if t["function"]["name"] == "search_mail"]
-    assert "newest_first" in tool["function"]["parameters"]["properties"]
+    assert "best_first" in tool["function"]["parameters"]["properties"]
+    assert "newest first" in tool["function"]["description"]
 
 
 def test_context_keeps_recent_turns_and_shortens_old_ones(setup: Setup) -> None:

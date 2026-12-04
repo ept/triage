@@ -162,6 +162,9 @@ def test_the_same_thing_is_arranged_once(setup: Setup) -> None:
         ({"when": "days_passed"}, "a number from 1 to 365"),
         ({"when": "days_passed", "days": 0}, "a number from 1 to 365"),
         ({"when": "days_passed", "days": True}, "a number from 1 to 365"),
+        ({"when": "days_passed", "days": 2.5}, "a number from 1 to 365"),
+        ({"when": "days_passed", "days": "three"}, "a number from 1 to 365"),
+        ({"when": "days_passed", "days": -1}, "It counts from the day the message arrived"),
         ({"when": "days_passed", "days": 3, "destination": ""}, "needs a destination"),
         ({"when": "days_passed", "days": 3, "destination": "Nowhere"}, "no folder called"),
         ({"when": "days_passed", "days": 3, "destination": "inbox"}, "already in INBOX"),
@@ -320,6 +323,22 @@ def arrange(setup: Setup, word: str, **arguments: Any) -> later.Arrangement:
     arrangement = setup.later.waiting()[-1]
     assert arrangement.origin == "chat"
     return arrangement
+
+
+@pytest.mark.parametrize("days", [3, 3.0, "3", " 3 "])
+def test_a_number_of_days_is_taken_as_models_write_it(setup: Setup, days: object) -> None:
+    arrangement = arrange(
+        setup, "pruning", when="days_passed", days=days, action="move", destination="archive"
+    )
+    assert (arrangement.when, arrangement.days) == ("days", 3)
+
+
+def test_what_is_arranged_for_a_time_that_is_over_is_done_at_the_next_look(setup: Setup) -> None:
+    # "Three days after it arrives", for a message that has been there for longer: the
+    # number is the rule's, and nothing has to be worked out from today's date.
+    later_on(setup, days=10)
+    arrange(setup, "pruning", when="days_passed", days=3, action="move", destination="archive")
+    assert setup.agent.carry_out_arrangements() == 1
 
 
 def test_days_are_counted_from_the_arrival_of_the_message(setup: Setup) -> None:

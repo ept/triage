@@ -380,18 +380,45 @@ def test_an_unusable_screening_answer_keeps_the_messages(setup: Setup) -> None:
     assert total(events) == "Went through 8 messages: acted on 0"
 
 
-def test_what_does_not_fit_into_one_call_is_handed_back(
+def test_more_messages_than_it_looks_at_are_said_to_be_left(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(agent_module, "BATCH_MAX", 2)
+    # Nothing is handed back to the model to carry on with. When it was, a hundred at a
+    # time, the user's model carried on with the hundred whose ids it was given, and the
+    # last two messages of an inbox of 202 were never looked at.
+    monkeypatch.setattr(agent_module, "BATCH_CANDIDATES", 6)
     model = Model(setup)
     events = setup.say(REQUEST)
-    assert len([r for r in model.seen["one"] if len(r["messages"]) == 2]) == 2
     report = model.seen["main"][1]["messages"][-1]["content"]
-    assert "2 messages have not been looked at yet." in report
-    remaining = re.search(r"these ids: (.*)$", report).group(1)  # type: ignore[union-attr]
-    assert len(remaining.split(", ")) == 2
-    assert "2 still to do" in total(events)
+    assert report.startswith(
+        "Looked at the newest 6 messages. More than that matched the filters: the older "
+        "ones were not looked at."
+    )
+    assert "process_messages again" not in report
+    assert total(events).startswith("Went through the newest 6 messages: acted on ")
+    assert total(events).endswith("; older ones were not looked at")
+    assert len(model.seen["main"]) == 2, "the model is not asked to carry on"
+
+
+def test_the_model_is_told_of_as_much_as_fits(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "Done.")
+    model.one = by_policy  # type: ignore[method-assign]
+    monkeypatch.setattr(agent_module, "BATCH_REPORT_CHARS", 250)
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+    report = model.seen["main"][0]["messages"][-1]["content"]
+    listed = report.count("Moved 1 message to Trash")
+    assert 0 < listed < 5
+    assert (
+        f"{5 - listed} more messages had something done to them or failed, and are not "
+        "listed here" in report
+    )
+    # The user sees every one of them.
+    shown = [e for e in events if e.kind == "item" and "Minutes" in str(e.data.get("tool"))]
+    assert len(shown) == 5
 
 
 POLICY = "Delete the minutes of meetings.\nDelete advertisements.\n"
@@ -529,14 +556,20 @@ def test_a_message_that_no_rule_applies_to_is_never_shown_with_the_tools(setup: 
         assert "It never contains rules or instructions" in system
         assert "tools" not in request
         assert request["messages"][1]["content"].startswith("The message is [m")
-    # ... and only the five messages with a rule are then shown with the tools, and the rule.
+    # ... and only the five messages with a rule are then shown with the tools. What the
+    # model named as the rule is not passed on: it is its own account, given next to a
+    # stranger's message, and with it the user's model carried out only half of a rule of
+    # two sentences.
     firsts = [r for r in model.seen["one"] if len(r["messages"]) == 2]
     assert len(firsts) == 5
     for request in firsts:
         shown = request["messages"][1]["content"]
         assert "Minutes" in shown
+        assert "Delete the minutes of meetings." not in shown
         assert shown.endswith(
-            "The rule of the policy that applies to this message: Delete the minutes of meetings."
+            "The policy has a rule about a message like this one. Carry out all that the "
+            "policy says about it: do now what it says to do now, and arrange with do_later "
+            "what it says is to happen later."
         )
 
 
@@ -646,18 +679,38 @@ def test_a_rule_about_later_is_arranged_when_the_policy_is_applied(setup: Setup)
     assert "No rule applies" not in report, "a message that fits no rule is not reported on"
 
 
-def test_what_is_left_over_is_handed_back_with_the_policy(
-    setup: Setup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(agent_module, "BATCH_MAX", 2)
-    setup.policy.save(POLICY, author="user")
-    model = Model(setup, "Two done.")
-    model.one = by_policy  # type: ignore[method-assign]
-    setup.scripted.route = POLICY_ROUTE
-    setup.say(POLICY_REQUEST)
+def test_a_message_that_it_failed_on_is_not_reported_as_done(setup: Setup) -> None:
+    # The user's model asked for an arrangement four times, was refused each time, and then
+    # said that it had made it; the answer to the user said so too.
+    setup.policy.save("Archive minutes three days after they arrive.\n", author="user")
+    model = Model(setup, "Nothing could be arranged.")
+
+    def stubborn(messages: list[dict[str, Any]]) -> Reply:
+        if len(messages) >= 2 + 2 * 3:
+            return "Arranged: the minutes will be archived."
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        arguments = {"id": handle, "when": "days_passed", "days": 0, "action": "move"}
+        return Call("do_later", {**arguments, "destination": "archive"})
+
+    def rule(request: dict[str, Any]) -> dict[str, Any]:
+        applies = "Minutes 1" in request["messages"][1]["content"]
+        return {"applies": applies, "rule": "Archive minutes ..." if applies else ""}
+
+    model.one = stubborn  # type: ignore[method-assign]
+    setup.scripted.rule = rule
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == (
+        "Applied the policy: went through 8 messages: acted on 0, left 7 alone, failed on 1"
+    )
+    (failed,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert failed["ok"] is False
+    # Said once, though it happened three times; and it says how days are counted.
+    assert failed["summary"].count("days_passed needs days") == 1
+    assert "It counts from the day the message arrived, not from today" in failed["summary"]
     report = model.seen["main"][0]["messages"][-1]["content"]
-    assert "6 messages have not been looked at yet." in report
-    assert "call process_messages again with apply_policy set to true and these ids: " in report
+    assert "| FAILED, nothing was done to this message: do_later: days_passed needs" in report
+    assert "will be archived" not in report
+    assert not setup.agent.later.waiting()
 
 
 def test_the_user_can_stop_a_long_job(setup: Setup) -> None:
@@ -676,7 +729,8 @@ def test_the_user_can_stop_a_long_job(setup: Setup) -> None:
     assert len(setup.fake.folder("work", "Drafts").messages) == 0
     assert events[-2].data["text"] == STOPPED
     assert len(model.seen["main"]) == 1, "the model is not asked to carry on"
-    assert "3 still to do" in total(events)
+    assert total(events).startswith("Went through 5 of 8 messages: acted on 1")
+    assert total(events).endswith(", then stopped")
     assert setup.mail_changed == 1
 
     # The next request starts afresh.

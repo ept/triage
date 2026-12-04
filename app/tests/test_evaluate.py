@@ -114,6 +114,20 @@ def test_something_for_later_asked_for_in_the_chat(model: tuple[str, ScriptedLlm
     assert result.error is None
     assert result.passed, result.checks
     assert "  ✓ Arranged: flag once you have replied to it" in shown
+    # What the model sent is shown as well: that is where the reason is when a step is
+    # refused or a search finds the wrong message.
+    assert '    → search_mail {"query": "Garden Weekly"}' in shown
+    assert '    → do_later {"id": "m1", "when": "replied", "action": "flag"}' in shown
+
+    # As the user's model asked, twice: for one result, taking that to be the newest. The
+    # announcement of a seminar matches the word better, and is a day older.
+    scripted.replies += [
+        Call("search_mail", {"query": "newsletter", "limit": 1}),
+        Call("do_later", {"id": "m1", **flag}),
+        "It will be flagged once you have replied.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["later-chat"], lambda text: None)
+    assert result.passed, result.checks
 
     # A model that makes up the id of the message before it looks for it, as the user's did:
     # the app refuses, the model recovers, and the one check says what the chat showed.

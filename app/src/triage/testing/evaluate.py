@@ -19,10 +19,11 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -32,7 +33,7 @@ from triage.attachments import AttachmentTexts
 from triage.chats import ChatStore
 from triage.gateway import GatewayClient
 from triage.later import LaterStore
-from triage.llm import LlmClient
+from triage.llm import ChatResult, LlmClient
 from triage.mime import parse_message, split_quoted
 from triage.policy import PolicyStore
 from triage.store import MessageKey, Store
@@ -226,6 +227,32 @@ def fillers(count: int) -> tuple[Mail, ...]:
     return tuple(mails)
 
 
+class _Telling(LlmClient):
+    """The client for the model, which also tells what the model asked for.
+
+    The conversation shows what the app made of a step ("Searched for ..."), and not what
+    the model sent. When a step is refused, a search finds the wrong message, or a message
+    is left alone, the reason is in what was sent: twice the output of a failed run did not
+    say what the model had done, and it took another run on the user's machine to find out.
+    """
+
+    tell: Callable[[str], None] | None = None
+
+    def stream_chat(self, messages: Sequence[Any], **options: Any) -> Iterator[str | ChatResult]:
+        for piece in super().stream_chat(messages, **options):
+            if isinstance(piece, ChatResult) and self.tell is not None:
+                for call in piece.tool_calls:
+                    self.tell(f"    → {call.name} {_short(call.arguments)}")
+                if options.get("json_schema") is not None:
+                    self.tell(f"    → {_short(piece.text)}")
+            yield piece
+
+
+def _short(text: str, limit: int = 300) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 class Bench:
     """An in-memory mailbox and an assistant that uses the model under test."""
 
@@ -235,6 +262,8 @@ class Bench:
         url: str,
         api_key: str | None,
         mailbox: Sequence[Mail] = MAILBOX,
+        *,
+        tell: Callable[[str], None] | None = None,
     ):
         self.mailbox = tuple(mailbox)
         self.fake = FakeGateway()
@@ -268,7 +297,10 @@ class Bench:
         self.fake.llm_handler = self._forward
         self.client = GatewayClient("http://gateway.test", transport=self.fake.transport())
         self.store = Store(directory / "cache")
-        self.llm = LlmClient("http://gateway.test", transport=self.fake.transport(), timeout=1200)
+        self.llm = _Telling("http://gateway.test", transport=self.fake.transport(), timeout=1200)
+        #: Where to say what the model asks for: each call of a tool with what it was given,
+        #: and each answer that it had to give in a fixed form.
+        self.llm.tell = tell
         self.chats = ChatStore(directory / "cache")
         self.agent = Agent(
             llm=self.llm,
@@ -805,7 +837,7 @@ def run(
         result = Result(scenario)
         started = time.monotonic()
         with tempfile.TemporaryDirectory() as directory:
-            bench = Bench(Path(directory), url, api_key, scenario.mailbox)
+            bench = Bench(Path(directory), url, api_key, scenario.mailbox, tell=show)
             try:
                 result.checks = scenario.run(bench, show)
             except Exception as exc:
