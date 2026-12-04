@@ -17,6 +17,7 @@ from typing import Literal
 
 from triage.gateway import (
     MAX_FETCH_UIDS,
+    MAX_SUBQUERIES,
     Account,
     FetchedMessage,
     Folder,
@@ -25,7 +26,9 @@ from triage.gateway import (
     GatewayProtocolError,
     MessageMeta,
     UidValidityChangedError,
+    q_or,
     q_since,
+    q_uids,
 )
 from triage.mime import ParsedMessage, parse_message
 from triage.store import NewMessage, StaleFolderError, Store, StoreError
@@ -194,6 +197,32 @@ class SyncProgress:
                 bytes_done=current.bytes_done + bytes_done,
                 error=error if error is not None else current.error,
             )
+
+
+def as_stored(
+    message: FetchedMessage, parser: Callable[[bytes], ParsedMessage] = parse_message
+) -> NewMessage:
+    """A message as it came from the gateway, parsed, in the form in which the cache takes it."""
+    parsed: ParsedMessage | None
+    parse_error: str | None = None
+    try:
+        parsed = parser(message.raw)
+    except Exception as exc:
+        # The parser promises not to raise, but a message that breaks that promise must not
+        # stop whoever is fetching mail: keep the raw message and note what happened.
+        logger.warning("could not parse message %s", message.uid)
+        parsed = None
+        parse_error = f"{type(exc).__name__}: {exc}"[:500]
+    if parsed is not None and parsed.problems:
+        parse_error = "; ".join(parsed.problems)[:500]
+    return NewMessage(
+        uid=message.uid,
+        flags=message.flags,
+        internal_date=message.internal_date,
+        raw=message.raw,
+        parsed=parsed,
+        parse_error=parse_error,
+    )
 
 
 def months_before(day: date, months: int) -> date:
@@ -377,7 +406,12 @@ class SyncEngine:
             self.store.reset_folder(account, name, plan.uid_validity)
         cached = self.store.cached_flags(account, name)
 
-        gone = [uid for uid in cached if uid not in plan.wanted]
+        # Messages from before the months that are cached, which a search on the mail
+        # server has brought in (see ``older.py``), stay for as long as the server has them.
+        kept = self.store.kept(account, name, self._clock()) - set(plan.wanted)
+        if kept:
+            kept = self._still_there(account, name, plan, kept)
+        gone = [uid for uid in cached if uid not in plan.wanted and uid not in kept]
         if gone:
             self.store.remove_messages(account, name, plan.uid_validity, gone)
         changed = {
@@ -407,6 +441,20 @@ class SyncEngine:
         self.store.mark_folder_synced(
             account, name, plan.uid_validity, uid_next=plan.uid_next, when=self._clock()
         )
+
+    def _still_there(
+        self, account: str, folder: str, plan: _FolderPlan, uids: set[int]
+    ) -> set[int]:
+        """Which of these messages the folder still has on the server."""
+        there: set[int] = set()
+        queries = q_uids(uids)
+        for start in range(0, len(queries), MAX_SUBQUERIES):
+            found = self.gateway.search(
+                account, folder, q_or(*queries[start : start + MAX_SUBQUERIES])
+            )
+            self._check_validity(plan, found.uid_validity)
+            there.update(found.uids)
+        return there & uids
 
     def _plan(self, account: str, folder: Folder) -> _FolderPlan:
         """Find out which messages of the folder should be in the cache."""
@@ -472,26 +520,7 @@ class SyncEngine:
     def _store_message(
         self, account: str, folder: str, uid_validity: int, message: FetchedMessage
     ) -> None:
-        parsed: ParsedMessage | None
-        parse_error: str | None = None
-        try:
-            parsed = self._parser(message.raw)
-        except Exception as exc:
-            # The parser promises not to raise, but a message that breaks that promise must
-            # not stop the sync: keep the raw message and note what happened.
-            logger.warning("could not parse message %s in %s/%s", message.uid, account, folder)
-            parsed = None
-            parse_error = f"{type(exc).__name__}: {exc}"[:500]
-        if parsed is not None and parsed.problems:
-            parse_error = "; ".join(parsed.problems)[:500]
-        new = NewMessage(
-            uid=message.uid,
-            flags=message.flags,
-            internal_date=message.internal_date,
-            raw=message.raw,
-            parsed=parsed,
-            parse_error=parse_error,
-        )
+        new = as_stored(message, self._parser)
         try:
             self.store.add_messages(account, folder, uid_validity, [new])
         except StaleFolderError as exc:

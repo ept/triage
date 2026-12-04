@@ -92,7 +92,10 @@ def test_a_question_about_what_the_user_sent(model: tuple[str, ScriptedLlm]) -> 
     shown: list[str] = []
     (result,) = evaluate.run(url, "key-for-tests", ["sent"], shown.append)
     assert not result.passed
-    assert "  ✓ Searched for mail from “sam.okafor@estates.example”: nothing found" in shown
+    assert (
+        "  ✓ Searched for mail from “sam.okafor@estates.example”, also on the mail server: "
+        "nothing found"
+    ) in shown
 
     scripted.replies += [
         Call("search_mail", {"to": "sam.okafor@estates.example"}),
@@ -439,6 +442,39 @@ def test_a_policy_with_things_to_be_done_later(model: tuple[str, ScriptedLlm]) -
         "the student's message went once the draft was deleted",
         "the newsletter went three days later",
     }
+
+
+def test_a_question_about_mail_that_only_the_server_has(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+    address = "sam.okafor@estates.example"
+    scripted.replies += [
+        # As the user's model named the folder: with its account in front.
+        Call("list_folders"),
+        Call("search_mail", {"query": "boat shed", "to": address, "folder": "work: Sent"}),
+        Call("read_message", {"id": "m1"}),
+        "You wrote that the boat shed needs a new roof, and that you can pay up to 900 EUR.",
+    ]
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["older"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 4
+    assert (
+        f"  ✓ Searched for “boat shed”, to “{address}”, in Sent, also on the mail server: 1 message"
+    ) in shown
+    assert "  … Looking on the mail server: Sent" in shown
+
+    # A model that looks only at what is recent does not find it.
+    scripted.replies += [
+        Call("search_mail", {"query": "boat shed", "to": address, "days": 30}),
+        "I found nothing about a boat shed.",
+    ]
+    (result,) = evaluate.run(url, "key-for-tests", ["older"], lambda text: None)
+    assert [text for text, ok in result.checks if not ok] == [
+        "looked on the mail server for it",
+        "the answer mentions the roof",
+        "the answer gives the sum",
+    ]
 
 
 def test_the_full_inbox_has_what_its_checks_expect() -> None:

@@ -45,7 +45,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from triage import later
+from triage import later, older
 from triage.attachments import AttachmentTexts, kind_of
 from triage.chats import ChatStore, Item, message_card
 from triage.gateway import (
@@ -68,6 +68,7 @@ from triage.mime import attachment_content, split_quoted
 from triage.policy import PolicyError, PolicyStore
 from triage.reply import ReplyStyle, attribution_line, style_of_account, time_zone, with_quote
 from triage.store import MessageKey, MessageSummary, StaleFolderError, Store, StoredMessage
+from triage.sync import SyncConfig, months_before
 
 MAX_STEPS = 12
 MAX_BODY_CHARS = 6000
@@ -177,7 +178,10 @@ _IDS = {
 TOOLS: list[dict[str, Any]] = [
     _function(
         "search_mail",
-        "Search the user's mail. Returns a list of messages with their ids, the newest first.",
+        "Search the user's mail. Returns a list of messages with their ids, the newest first. "
+        "What is searched is the copy on this computer: the whole inbox, and of the other "
+        "folders the mail of the last few months. Older mail is looked for on the mail server "
+        "when the search finds nothing here, or when older is set.",
         {
             "query": {
                 "type": "string",
@@ -200,6 +204,12 @@ TOOLS: list[dict[str, Any]] = [
                 "to: for finding what the user sent to somebody",
             },
             "days": {"type": "integer", "description": "Only messages from the last N days"},
+            "older": {
+                "type": "boolean",
+                "description": "true to look on the mail server as well, for mail from before "
+                "the last few months: when the user asks about something long ago, or for "
+                "everything of a kind. Takes longer.",
+            },
             "unread_only": {"type": "boolean"},
             "flagged_only": {"type": "boolean"},
             "needs_reply": {
@@ -425,6 +435,9 @@ propose_policy_change with the complete new policy text.
 - If the user wants something done to a message later, once something has happened (they have \
 sent or deleted the draft, they have replied, some days have passed), find the message first, \
 then call do_later with its id. Do not do it now.
+- This computer holds the whole inbox, and of the other folders the mail of the last few \
+months. A search says so when it also looked on the mail server for older mail. If the user \
+asks about something that may be older, search with older set to true.
 - Be brief and concrete. If a search finds nothing, say so.
 
 Accounts: {accounts}
@@ -830,6 +843,8 @@ def _searched_for(
         parts.append("needing a reply")
     if options.get("since") is not None and isinstance(days, int):
         parts.append(f"of the last {_plural(days, 'day')}")
+    if options.get("account") and not options.get("folder"):
+        parts.append(f"in the account {_one_line(options['account'], 40)}")
     if not parts:
         return "recent mail"
     return ", ".join(parts) if query.strip() else "mail " + ", ".join(parts)
@@ -888,10 +903,13 @@ class Agent:
         clock: Callable[[], datetime] | None = None,
         on_mail_changed: Callable[[], None] | None = None,
         time_zone: Callable[[], str] | None = None,
+        months: int = SyncConfig().months,
     ):
         """``time_zone`` returns the name of the user's time zone, or "" if it is not known.
         Without ``texts``, the assistant cannot read attachments, and is not offered the tool.
+        ``months`` is how far back the local copy of folders other than the inbox reaches.
         """
+        self.months = months
         self.llm = llm
         self.store = store
         self.gateway = gateway
@@ -1534,8 +1552,12 @@ class _Context:
         folder = arguments.get("folder")
         sender = arguments.get("from")
         recipient = arguments.get("to")
+        account, name = (
+            self._folder(folder) if isinstance(folder, str) and folder.strip() else (None, None)
+        )
         return query, {
-            "folder": self._folder_name(folder) if isinstance(folder, str) and folder else None,
+            "account": account,
+            "folder": name,
             "since": since,
             "unread": True if arguments.get("unread_only") is True else None,
             "flagged": True if arguments.get("flagged_only") is True else None,
@@ -1550,25 +1572,110 @@ class _Context:
             else "date",
         }
 
-    def tool_search_mail(self, arguments: dict[str, Any]) -> Outcome:
+    def tool_search_mail(self, arguments: dict[str, Any]) -> Generator[AgentEvent, None, Outcome]:
         query, options = self._search_options(arguments)
         limit = arguments.get("limit")
         limit = max(1, min(int(limit), MAX_SEARCH_RESULTS)) if isinstance(limit, int) else 10
         needs_reply = arguments.get("needs_reply") is True
-        if needs_reply:
+
+        def here() -> list[MessageSummary]:
+            if not needs_reply:
+                return self.store.search(query, limit=limit + 1, **options)
             # The index cannot filter on the analysis, so look at more candidates.
-            candidates = self.store.search(query, limit=200, **options)
-            found = []
-            for message in candidates:
+            fitting = []
+            for message in self.store.search(query, limit=200, **options):
                 analysis = self.store.get_analysis(message.key)
                 if analysis is not None and analysis.result.get("needs_reply"):
-                    found.append(message)
-        else:
-            found = self.store.search(query, limit=limit + 1, **options)
+                    fitting.append(message)
+            return fitting
+
+        found = here()
+        # The local copy has all of the inbox, and of the other folders what arrived since
+        # this day. A question about something older found nothing, though the user's mail
+        # program had it. So the mail server is asked too: when nothing is found here, or
+        # when the model says that older mail is meant.
+        cutoff = months_before(self.agent._clock().date(), self.agent.months)
+        asked_for = arguments.get("older") is True
+        since = options["since"]
+        inbox = any(f.role == "inbox" and f.name == options["folder"] for f in self.store.folders())
+        possible = (
+            (asked_for or bool(query.strip() or options["sender"] or options["recipient"]))
+            and not needs_reply
+            and not inbox
+            and (since is None or since.date() < cutoff)
+        )
+        looked: older.Looked | None = None
+        note = ""
+        if possible and (asked_for or not found):
+            try:
+                server_query = older.server_query(
+                    query,
+                    sender=options["sender"],
+                    recipient=options["recipient"],
+                    unread=options["unread"],
+                    flagged=options["flagged"],
+                    since=None if since is None else since.date(),
+                    before=cutoff,
+                )
+            except older.NotSearchableError as exc:
+                note = f"Older mail was not looked for on the mail server: {exc}."
+            else:
+                steps = older.look(
+                    self.gateway,
+                    self.store,
+                    server_query,
+                    older.folders_to_search(
+                        self.store.folders(), account=options["account"], folder=options["folder"]
+                    ),
+                    self.agent._clock(),
+                    should_stop=lambda: self.agent.stopping,
+                )
+                while True:
+                    try:
+                        progress = next(steps)
+                    except StopIteration as stop:
+                        looked = stop.value
+                        break
+                    yield AgentEvent("progress", {"text": progress})
+        day = f"{cutoff.day} {cutoff:%B %Y}"
+        if looked is not None and looked.folders:
+            if looked.fetched:
+                found = here()
+                note = (
+                    f"Mail from before {day} is not kept on this computer, so the mail server "
+                    f"was searched for it as well: {_plural(looked.fetched, 'older message')} "
+                    "came from there."
+                )
+                if looked.more:
+                    note += (
+                        " The server has more that match than were fetched: narrow the search "
+                        "to get at them."
+                    )
+            elif looked.found:
+                note = (
+                    f"The mail server was searched as well, for mail from before {day}: what "
+                    "it has of that kind is here already."
+                )
+            else:
+                note = (
+                    f"The mail server was searched as well, for mail from before {day}: it "
+                    "has none that matches."
+                )
+            if looked.problems:
+                note += f" Not everything could be searched ({'; '.join(looked.problems[:3])})."
+        elif possible and found and not note:
+            note = (
+                f"Outside the inbox, only mail since {day} was searched. For older mail, "
+                "search again with older set to true."
+            )
+        note = neutralise(note)
+
         more = len(found) > limit
         found = found[:limit]
         best_first = options["order"] == "relevance"
         what = _searched_for(query, options, days=arguments.get("days"), needs_reply=needs_reply)
+        if looked is not None and looked.folders:
+            what += ", also on the mail server"
         if not found:
             content = "No messages found."
             if options["sender"] and not options["recipient"]:
@@ -1578,6 +1685,8 @@ class _Context:
                     " “from” finds only what that person wrote: to find what was sent to "
                     "them, search again with “to”."
                 )
+            if note:
+                content += f" {note}"
             return Outcome(content, f"Searched for {what}: nothing found")
         lines = [neutralise(self._line(message)) for message in found]
         content = (
@@ -1597,6 +1706,8 @@ class _Context:
                 "same way returns the same ones: narrow the search, or use process_messages "
                 "to go through all of them."
             )
+        if note:
+            content += f"\n{note}"
         if best_first:
             what += ", best matches first"
         return Outcome(
@@ -1606,16 +1717,50 @@ class _Context:
             cards=[message_card(m, self._handle(m)) for m in found],
         )
 
-    def _folder_name(self, name: str) -> str:
-        """Match a folder name loosely, since models rarely get the case right."""
+    def _folder(self, wanted: str) -> tuple[str | None, str]:
+        """The folder that a model means, and the account if it named one.
+
+        Matched loosely: models rarely get the case right, and they give a folder as the
+        list of folders shows it, with its account in front ("work: Sent Items") and
+        sometimes its role behind. The user's model did the first, the search took the
+        whole of it for a folder's name, and found nothing, since no folder is called that.
+        A folder that does not exist is refused, so that the model does not take "nothing
+        found" for an answer about the mail.
+        """
         folders = self.store.folders()
-        for folder in folders:
-            if folder.name == name:
-                return folder.name
-        for folder in folders:
-            if folder.name.lower() == name.lower() or (folder.role or "") == name.lower():
-                return folder.name
-        return name
+
+        def among(candidates: Sequence[Any], name: str) -> str | None:
+            for folder in candidates:
+                if folder.name == name:
+                    return str(folder.name)
+            lowered = name.lower()
+            for folder in candidates:
+                if folder.name.lower() == lowered or (folder.role or "") == lowered:
+                    return str(folder.name)
+            return None
+
+        wanted = wanted.strip()
+        found = among(folders, wanted)
+        if found is not None:
+            return None, found
+        plain = re.sub(r"\s*\([a-z]+\)$", "", wanted)  # "Sent Items (sent)"
+        for account in {folder.account for folder in folders}:
+            for separator in (": ", ":", "/"):
+                prefix = account + separator
+                if plain.lower().startswith(prefix.lower()):
+                    mine = [folder for folder in folders if folder.account == account]
+                    found = among(mine, plain[len(prefix) :].strip())
+                    if found is not None:
+                        return account, found
+        found = among(folders, plain)
+        if found is not None:
+            return None, found
+        names = ", ".join(sorted({folder.name for folder in folders if folder.selectable})[:30])
+        raise ToolError(
+            f"there is no folder called {_one_line(wanted, 60)}. The folders are: {names}"
+            if names
+            else "no folders are known yet; the mail has not been fetched"
+        )
 
     def tool_read_message(self, arguments: dict[str, Any]) -> Outcome:
         message = self._message(arguments.get("id"))
@@ -1781,6 +1926,9 @@ class _Context:
 
     def _destination(self, account: str, wanted: str) -> str:
         folders = [f for f in self.store.folders(account) if f.selectable]
+        if wanted.lower().startswith(f"{account.lower()}:"):
+            # As the list of folders shows it, with the account in front.
+            wanted = wanted[len(account) + 1 :].strip()
         lowered = wanted.lower()
         if lowered in ROLE_DESTINATIONS:
             for folder in folders:

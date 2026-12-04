@@ -15,6 +15,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 PASSWORD = "correct-horse-battery-staple"
@@ -196,8 +197,13 @@ class RealGateway:
         _wait_for_port(port, "the gateway", process)
         return f"http://127.0.0.1:{port}"
 
-    def deliver(self, folder: str, raw: bytes, *, seen: bool = False) -> None:
-        """Put a message into a folder, as if it had just arrived."""
+    def deliver(
+        self, folder: str, raw: bytes, *, seen: bool = False, arrived: datetime | None = None
+    ) -> Path:
+        """Put a message into a folder, as if it had just arrived (or at ``arrived``).
+
+        Returns the file that holds it, which can be removed to delete the message.
+        """
         root = self.path / "mail" / self.user
         maildir = root if folder.upper() == "INBOX" else root / ("." + folder.replace("/", "."))
         for sub in ("cur", "new", "tmp"):
@@ -206,6 +212,10 @@ class RealGateway:
         name = f"{1_700_000_000 + self._counter}.M{self._counter}P1.test"
         target = maildir / "cur" / f"{name}:2,S" if seen else maildir / "new" / name
         target.write_bytes(raw)
+        if arrived is not None:
+            # The server takes the file's time for the time of arrival.
+            os.utime(target, (arrived.timestamp(), arrived.timestamp()))
+        return target
 
     def close(self) -> None:
         for process in reversed(self._processes):

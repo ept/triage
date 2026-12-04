@@ -187,6 +187,7 @@ class FakeGateway:
         self.truncate_fetch_after: int | None = None
         self.fetch_error_after: tuple[int, str] | None = None
         self.requests: list[tuple[str, str]] = []  # (method, path) of every request handled
+        self.searches: list[dict[str, Any]] = []  # every search that was asked for, as it came
         self._deletions: dict[str, list[datetime]] = {}
         self._deletion_warned: dict[str, datetime] = {}
         self._next_uid_validity = 1000
@@ -597,6 +598,7 @@ class FakeGateway:
 
     def _messages_search(self, request: dict[str, Any]) -> object:
         with self._lock:
+            self.searches.append(request)
             _account, folder = self._folder(request, "messages/search")
             query = _field(request, "query", dict)
             _validate_query(query, 1)

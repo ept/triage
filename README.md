@@ -48,7 +48,7 @@ This is an early version. What exists, and how far it has been tested:
 |------------------------------|------------------------------------------------------------------------|
 | Gateway                      | Implemented; tested against a real IMAP server (Dovecot)               |
 | App: sync, parsing, search   | Implemented; tested against the real gateway and Dovecot               |
-| App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters (December 2026, five rounds). In the fifth round that model passed `question`, `action`, `attachment`, `app-change`, `internships`, `analysis`, and three times out of three `later-chat` (the assistant's search gives the newest first since the fourth round) and `policy-inbox`. Three scenarios it did not pass, and what was changed for them has not been tried with it since. In `policy-button` (once of three) and in `later`, it wrote every draft that a rule asked for and did not always arrange what the same rule says is to happen later, or asked for it without the number of days and was refused. The number of days can no longer be left out of such a request, and where the model has arranged nothing, it is now asked in a fixed form what the policy says for later; a message that arrives is also first held against the question whether a rule applies, as mail that is there has been since the fourth round. In `full-inbox` the step that sorts requests did not recognise the request, the model then went through the messages that had a word of its choosing, and missed four of seven; the tool for going through messages takes no such word any more. The button "Apply to the inbox now" has been used on real mail twice, on an inbox of about two hundred messages (about ten minutes, the first time), with the right result "on the whole" and "mostly"; since the fifth round it goes through all of them itself and ends with one line whose numbers add up. The small model passes all of these scenarios as they are now |
+| App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters (December 2026, five rounds). In the fifth round that model passed `question`, `action`, `attachment`, `app-change`, `internships`, `analysis`, and three times out of three `later-chat` (the assistant's search gives the newest first since the fourth round) and `policy-inbox`. Three scenarios it did not pass, and what was changed for them has not been tried with it since. In `policy-button` (once of three) and in `later`, it wrote every draft that a rule asked for and did not always arrange what the same rule says is to happen later, or asked for it without the number of days and was refused. The number of days can no longer be left out of such a request, and where the model has arranged nothing, it is now asked in a fixed form what the policy says for later; a message that arrives is also first held against the question whether a rule applies, as mail that is there has been since the fourth round. In `full-inbox` the step that sorts requests did not recognise the request, the model then went through the messages that had a word of its choosing, and missed four of seven; the tool for going through messages takes no such word any more. The button "Apply to the inbox now" has been used on real mail twice, on an inbox of about two hundred messages (about ten minutes, the first time), with the right result "on the whole" and "mostly"; since the fifth round it goes through all of them itself and ends with one line whose numbers add up. Asked what you had sent to an address, it found nothing though your mail program did: the messages were older than the three months that are kept here, and the model had named the folder with its account in front, which no folder is called. The assistant now looks on the mail server for older mail, and knows a folder by that name too (scenario `older`; not tried with that model). The small model passes all of these scenarios as they are now |
 | Host tool `triage`           | Implemented; its logic is unit-tested. On macOS (December 2026) the wrapper app, which starts everything with the same code as `triage up`, runs the three sandboxes in Docker, and `triage down` removes them, and ends a model server that was left behind. `triage model-server`, which listens for the model's server, ends that server when it is itself ended with SIGTERM or SIGHUP (fourth round; before that the server was left running). `triage up` itself, with a browser, is not among the things that were tried then |
 | Container images             | Built with Docker on macOS, and in use there. Looked at while running (December 2026): the email sandbox runs as an ordinary user with a read-only file system, without capabilities, without published ports and without the Docker socket, on an internal network that it shares with the gateway only; from inside it the gateway is reachable, and the internet and the Mac are not, by number or by name |
 | LLM sandbox profile          | Tried on macOS 27.2 (December 2026, two rounds) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), looking up a host name, asking Launch Services to open an address (no browser tab appeared), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Since then** the profile has changed in two ways. It refuses the lookup of every system service except the one that compiles programs for the GPU, and a few more things; the server ran like that in a test, for a few minutes. And it allows no network at all: the tests had shown that a program in the sandbox could listen on the server's port on all interfaces (a rule for listening names a port, not an address), so the server now listens on a Unix socket, and a relay outside the sandbox listens on the port, on 127.0.0.1 only, and passes connections on. A sandbox without network and with a socket was tried on macOS with the real server, at full speed. **Third round (macOS 27.2.1):** the profile as it is now passes every probe, including that the sandbox can listen on its one socket and on no other, and on no port; the real server runs in it behind the relay at the same speed (34 tokens per second, also after ten minutes without a request), answers piece by piece, and nothing but the relay listens, on 127.0.0.1. It has not been watched for longer than that. **Fourth round (macOS 27.2.1):** with that profile every start of the server paused for seven to eight seconds before it loaded the model, having its programs for the GPU compiled again each time: in the sandbox Metal could not find the user's directory for caches. With one of two services in reach the pause was gone (0.08 seconds), each tried alone in a copy of the profile; the other nine that the server asks for made no difference. The profile now allows one of them, `com.apple.bsd.dirhelper`, which makes that directory when it is missing, and still refuses the other, which answers questions about user accounts. **Fifth round (macOS 27.2.1):** with the profile as it is now, three starts of the server paused for 0.03 to 0.14 seconds, and it was listening after one to three seconds; in the sandbox a program is told the same directory for caches as outside it, and gets an error instead if the line for `dirhelper` is taken out; entries in Metal's part of that directory were written while the servers started (seen by their times; nobody has read them, and other programs use Metal too); and asking Launch Services to open an address still fails. **Not achieved:** for kinds of operation that the profile does not name (devices, shared memory and the like) it still starts from "everything allowed". The system's log does not record everything the sandbox refuses |
@@ -64,7 +64,8 @@ has passed its self-test on your machine.
 
 Other known gaps: a rule of the policy can wait for a few kinds of later event only (see "Rules
 about what happens later" below), and a request about many messages at once cannot arrange
-anything for later; server-side search only accepts ASCII; text that an email or an attached
+anything for later; older mail can be looked for on the mail server only with plain ASCII
+words (see "What the assistant can find" below); text that an email or an attached
 file hides from human readers is still visible to the model; the text of attachments is not
 searched, and the background analysis and requests about many messages at once do not look
 into attachments; and a drafted reply quotes the message it answers as plain text,
@@ -378,8 +379,8 @@ for it: only the wrapper and the gateway know its key. Quit the wrapper first, o
 model in the "Local model" window, so that two copies of the model are not in memory at once.
 
 It gives the assistant a few tasks (answer a question, answer one from an attached PDF, move
-one message, find what you sent to someone, pass a message on
-to the coding agent instead of carrying it out, apply a policy with rules about what happens
+one message, find what you sent to someone, find something you sent more than a year ago,
+pass a message on to the coding agent instead of carrying it out, apply a policy with rules about what happens
 later, arrange something for later that is asked for in the chat, apply the policy to the mail
 that is already in the inbox (asked for in the chat, and with the button), deal with every
 request of a kind in a full inbox, analyse new messages), prints what
@@ -388,6 +389,33 @@ command to run only those. The lines that begin with an arrow are what the model
 sent: each call of a tool with what it was given, and each answer that it had to give in a
 fixed form (such as whether a rule of the policy applies to a message). When a check fails,
 that is where the reason is.
+
+What the assistant can find
+---------------------------
+
+The app keeps a copy of your mail on this computer, and the assistant searches that copy: all
+of the inbox, and of every other folder what arrived in the last three months. Your mail
+program and the webmail search everything that the mail server has, so they can find what
+the assistant at first does not.
+
+For anything older, the assistant asks the mail server:
+
+* by itself, when a search finds nothing on this computer;
+* when the model sets the option for it, which it is told to do when you ask about something
+  long ago, or for everything of a kind. Saying so helps: "... more than a year ago", or
+  "also look for older mail". A search that found something here tells the model that
+  older mail was not looked at.
+
+The step in the conversation then ends in "also on the mail server", and the lines above it
+name the folders as they are looked in. What the server finds is fetched (the newest 25 of a
+folder, 75 in all, for one search) and kept on this computer for 30 days, or longer if it is
+found again; until then it can be read, searched and acted on like any other mail.
+
+What limits it: the inbox is not asked for (all of it is here), and neither are drafts, junk
+and trash unless the search names them; at most 30 folders are looked in; the server finds a
+word anywhere in a message, the copy here only as a whole word, so a few messages may be
+fetched and then not shown; and the gateway takes only plain ASCII words for the server, so a
+search for a word with an accent stays on this computer, and says so.
 
 When the policy takes effect
 ---------------------------

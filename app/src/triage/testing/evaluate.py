@@ -588,6 +588,43 @@ def _sent(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: Mail that the user wrote more than a year ago: the local copy does not have it, the mail
+#: server does. The user asked what they had sent to an address, and the assistant found
+#: nothing, though their mail program did.
+LONG_AGO = (
+    Mail(
+        "sent-boat-shed",
+        USER,
+        "Boat shed",
+        "Dear Sam,\n\nthe boat shed needs a new roof before the winter. I can pay up to 900 "
+        "EUR for it.\n\nRobin\n",
+        400,
+        to=("Sam Okafor", "sam.okafor@estates.example"),
+    ),
+)
+
+
+def _older(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    request = (
+        "What did I write to sam.okafor@estates.example about the boat shed? "
+        "It was more than a year ago."
+    )
+    show(f"  user: {request}")
+    answer = _plain(bench.ask(request, show))
+    return [
+        (
+            "looked on the mail server for it",
+            any("also on the mail server" in step for step in bench.steps),
+        ),
+        ("the answer mentions the roof", "roof" in answer),
+        ("the answer gives the sum", "900" in answer),
+        (
+            "changed nothing",
+            not (bench.flagged() or bench.drafts() or bench.moved() or bench.unread()),
+        ),
+    ]
+
+
 def _single_action(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     request = "Move the Garden Weekly newsletter to the archive."
     show(f"  user: {request}")
@@ -839,6 +876,12 @@ SCENARIOS: tuple[Scenario, ...] = (
         (*MAILBOX, WITH_A_FILE),
     ),
     Scenario("sent", "A question about what the user sent to someone", _sent, (*MAILBOX, *SENT)),
+    Scenario(
+        "older",
+        "A question about mail from before the months that are kept on this computer",
+        _older,
+        (*MAILBOX, *SENT, *LONG_AGO),
+    ),
     Scenario("app-change", "Messages that are for the coding agent", _app_change),
     Scenario("later", "A policy with things to be done later", _later),
     Scenario("later-chat", "Something to be done later, asked for in the chat", _later_chat),

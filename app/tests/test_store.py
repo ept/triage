@@ -153,6 +153,8 @@ def test_creates_two_databases_in_wal_mode(store: Store) -> None:
     for name in (INDEX_FILE, RAW_FILE):
         db = sqlite3.connect(store.cache_dir / name)
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        # Still the first version of the schema: the version of the app before this one
+        # must be able to open the same database if an update has to be taken back.
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
         db.close()
 

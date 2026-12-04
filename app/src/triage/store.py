@@ -307,6 +307,20 @@ def _raw_v1(db: sqlite3.Connection) -> None:
 
 
 INDEX_MIGRATIONS: tuple[Migration, ...] = (_index_v1,)
+
+# Until when a message is kept that the sync would not keep: one that a search on the mail
+# server brought in, from before the months that are cached (seconds since the epoch).
+#
+# Not a migration, on purpose. When an update of the app fails after it has started, the
+# version before it keeps running, on this same database; a schema version that it does not
+# know would stop it. A table that it has never heard of does not: it removes such messages
+# at its next sync, and the mark goes with them.
+_KEPT_TABLE = """
+CREATE TABLE IF NOT EXISTS kept (
+    message INTEGER PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+    until   INTEGER NOT NULL
+)
+"""
 RAW_MIGRATIONS: tuple[Migration, ...] = (_raw_v1,)
 
 
@@ -405,15 +419,16 @@ _FTS_COLUMNS = {
 _QUERY_TOKEN = re.compile(r'(?:([A-Za-z]+):)?(?:"([^"]*)"|(\S+))')
 
 
-def fts_query(text: str) -> str | None:
-    """Translate what a person or a model types into a safe FTS5 query.
+def query_terms(text: str) -> list[tuple[str | None, str, bool]]:
+    """What a person or a model types into a search, as terms.
 
-    Words must all match. ``"double quotes"`` make a phrase, a trailing ``*`` matches a prefix,
-    and ``subject:``, ``from:``, ``to:``, and ``body:`` restrict a term to that part of the
-    message. Everything else is taken literally, so no input can cause a syntax error. Returns
-    None if the text contains nothing to search for.
+    Each term is the part of the message that it is restricted to (a column of the full-text
+    index, or None), the words, and whether they are the beginning of a word. ``"double
+    quotes"`` make one term of several words, a trailing ``*`` marks a beginning, and
+    ``subject:``, ``from:``, ``to:``, and ``body:`` restrict a term. Everything else is taken
+    literally.
     """
-    terms = []
+    terms: list[tuple[str | None, str, bool]] = []
     for match in _QUERY_TOKEN.finditer(clean_text(text[:2000])):
         prefix, phrase, word = match.group(1), match.group(2), match.group(3)
         column = _FTS_COLUMNS.get(prefix.lower()) if prefix else None
@@ -428,12 +443,24 @@ def fts_query(text: str) -> str | None:
         term = " ".join(term.replace('"', " ").split())
         if not any(character.isalnum() for character in term):
             continue
+        terms.append((column, term, is_prefix))
+        if len(terms) >= 32:
+            break
+    return terms
+
+
+def fts_query(text: str) -> str | None:
+    """Translate what a person or a model types into a safe FTS5 query.
+
+    Words must all match; see :func:`query_terms` for what can be typed. No input can cause
+    a syntax error. Returns None if the text contains nothing to search for.
+    """
+    terms = []
+    for column, term, is_prefix in query_terms(text):
         quoted = f'"{term}"'
         if is_prefix:
             quoted += "*"
         terms.append(f"{column} : {quoted}" if column else quoted)
-        if len(terms) >= 32:
-            break
     return " AND ".join(terms) if terms else None
 
 
@@ -465,6 +492,7 @@ class Store:
         self._write_lock = threading.RLock()
         self._closed = False
         _migrate(self._index(), INDEX_MIGRATIONS, "index")
+        self._index().execute(_KEPT_TABLE)
         _migrate(self._raw(), RAW_MIGRATIONS, "raw message")
 
     # -- connections ---------------------------------------------------------------------
@@ -679,22 +707,66 @@ class Store:
         folder: str,
         uid_validity: int,
         messages: Iterable[NewMessage],
+        *,
+        keep_until: datetime | None = None,
     ) -> int:
         """Add messages to a folder, replacing any that are cached under the same UID.
 
         The folder must be cached under ``uid_validity`` (see :meth:`reset_folder`); otherwise
         :class:`StaleFolderError` is raised. Returns the number of messages added. All of them
         are added in one transaction.
+
+        With ``keep_until``, the messages are marked as ones to keep until then (see
+        :meth:`kept`), in the same transaction: a sync that runs meanwhile never sees them
+        without the mark.
         """
         count = 0
+        until = None if keep_until is None else _epoch(keep_until)
         with self._write_lock, self._write(self._index()) as db:
             folder_id = self._folder_id(db, account, folder, uid_validity)
             for message in messages:
                 # The raw message is committed (in its own database) before the metadata.
                 digest = self._put_raw(message.raw)
                 self._insert(db, folder_id, message, digest)
+                if until is not None:
+                    db.execute(
+                        "INSERT OR REPLACE INTO kept (message, until) "
+                        "SELECT id, ? FROM messages WHERE folder_id = ? AND uid = ?",
+                        (until, folder_id, message.uid),
+                    )
                 count += 1
         return count
+
+    def keep(
+        self, account: str, folder: str, uid_validity: int, uids: Iterable[int], until: datetime
+    ) -> None:
+        """Keep these messages until ``until`` at least, if they are kept at all.
+
+        Only messages that are marked already are concerned: the others are in the cache
+        because the sync wants them there, and leave it when the sync no longer does.
+        """
+        with self._write(self._index()) as db:
+            folder_id = self._folder_id(db, account, folder, uid_validity)
+            db.executemany(
+                "UPDATE kept SET until = max(until, ?) WHERE message IN "
+                "(SELECT id FROM messages WHERE folder_id = ? AND uid = ?)",
+                [(_epoch(until), folder_id, uid) for uid in uids],
+            )
+
+    def kept(self, account: str, folder: str, now: datetime) -> set[int]:
+        """The UIDs of the folder's messages that are to be kept beyond what the sync keeps.
+
+        These are messages from before the months that are cached, which a search on the
+        mail server has brought in. The sync leaves them where they are for as long as the
+        server has them, until their time is up.
+        """
+        rows = self._index().execute(
+            "SELECT m.uid FROM kept k JOIN messages m ON m.id = k.message "
+            "JOIN folders f ON f.id = m.folder_id "
+            "WHERE f.account = ? AND f.name = ? AND k.until > ?",
+            (account, folder, _epoch(now)),
+        )
+        return {row[0] for row in rows}
 
     @staticmethod
     def _insert(db: sqlite3.Connection, folder_id: int, message: NewMessage, digest: bytes) -> None:

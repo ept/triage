@@ -462,7 +462,10 @@ def test_search_filters(setup: Setup) -> None:
     assert "Lunch invitation" in results[0]
     assert "Invoice 1042" in results[1]
     assert "Lunch" not in results[1]
-    assert results[2] == "No messages found."
+    assert results[2] == (
+        "No messages found. The mail server was searched as well, for mail from before "
+        "20 August 2026: it has none that matches."
+    )
     assert "work: INBOX (inbox) — 3 messages, 3 unread" in results[3]
 
 
@@ -492,7 +495,7 @@ def test_a_search_finds_what_the_user_sent_to_someone(setup: Setup) -> None:
     assert "Room for the workshop" in results[1]
     steps = [e.data["tool"]["summary"] for e in events if e.kind == "item" and e.data.get("tool")]
     assert steps == [
-        "Searched for mail from “sam.okafor@example.org”: nothing found",
+        "Searched for mail from “sam.okafor@example.org”, also on the mail server: nothing found",
         "Searched for mail to “sam.okafor@example.org”: 1 message",
         "Searched for mail to “okafor”, in INBOX, unread, of the last 7 days: nothing found",
         "Searched for “zeppelin”, from “alex”, needing a reply: nothing found",

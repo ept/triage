@@ -5,13 +5,15 @@ Run with ``TRIAGE_GATEWAY_BIN=../trusted/target/debug/triage-gateway uv run pyte
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import real_gateway
 
+from triage import older
 from triage.gateway import (
     ForbiddenError,
     GatewayClient,
@@ -23,7 +25,7 @@ from triage.gateway import (
 from triage.mime import Address
 from triage.reply import ReplyStyle, attribution_line, with_quote
 from triage.store import MessageKey, Store
-from triage.sync import SyncEngine
+from triage.sync import SyncEngine, months_before
 from triage.testing.samples import ALEX, KIM, USER, make_message
 
 pytestmark = pytest.mark.skipif(
@@ -236,6 +238,79 @@ def test_a_quoted_reply_survives_the_real_gateway(
         "> ",
     ]
     assert ">> an older line" in draft.text
+    store.close()
+
+
+def test_older_mail_is_found_on_the_server_and_kept(
+    server: real_gateway.RealGateway, real_client: GatewayClient, tmp_path: Path
+) -> None:
+    # The local copy has the last months of a folder; a search for something older asks
+    # the server, in the words of the gateway's contract, and the sync then asks it whether
+    # what was brought in is still there.
+    sam = ("Sam Okafor", "sam.okafor@example.org")
+    long_ago = NOW - timedelta(days=400)
+    populate(server)
+    files = [
+        server.deliver(
+            "Archive",
+            make_message(
+                sender=USER,
+                to=[sam] if number != 3 else [KIM],
+                cc=[sam] if number == 3 else [],
+                subject=f"Zeppelin hangar {number}",
+                text=f"Dear Sam, about hangar {number}.\n",
+                date=long_ago,
+                message_id=f"<hangar-{number}@example.org>",
+            ),
+            seen=True,
+            arrived=long_ago + timedelta(days=number),
+        )
+        for number in (1, 2, 3)
+    ]
+    store = Store(tmp_path / "cache")
+    engine = SyncEngine(real_client, store)
+    assert engine.sync_all().errors == []
+    assert store.search("hangar") == [], "older than what is cached"
+
+    cutoff = months_before(NOW.date(), 3)
+    folders = older.folders_to_search(store.folders())
+    assert "INBOX" not in [folder.name for folder in folders]
+
+    def look(query: Mapping[str, Any]) -> older.Looked:
+        steps = older.look(real_client, store, query, folders, NOW)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as stop:
+                looked: older.Looked = stop.value
+                return looked
+
+    # Nothing newer than the cached months is asked for, and words are looked for as given.
+    looked = look(older.server_query("gardening", before=cutoff))
+    assert (looked.found, looked.fetched, looked.problems) == (0, 0, [])
+    looked = look(
+        older.server_query(
+            'hangar subject:"zeppelin hangar"', recipient="OKAFOR", unread=False, before=cutoff
+        )
+    )
+    assert (looked.found, looked.fetched, looked.problems) == (3, 3, [])
+    found = store.search("hangar", recipient="okafor", order="date")
+    assert [m.subject for m in found] == [f"Zeppelin hangar {n}" for n in (3, 2, 1)]
+    assert store.get_raw(found[0].key) is not None
+
+    # The next sync asks the server for exactly these, and leaves them where they are.
+    assert engine.sync_all().errors == []
+    assert len(store.search("hangar")) == 3
+    # One that is deleted on the server goes from the local copy.
+    files[0].unlink()
+    assert engine.sync_all().errors == []
+    assert [m.subject for m in store.search("hangar", order="date")] == [
+        "Zeppelin hangar 3",
+        "Zeppelin hangar 2",
+    ]
+    # What the server cannot be asked for is refused before it is asked.
+    with pytest.raises(older.NotSearchableError):
+        older.server_query("Zürich", before=cutoff)
     store.close()
 
 

@@ -21,6 +21,8 @@ DEFAULT_GATEWAY_URL = "http://gateway:8100"
 MAX_LIST_LIMIT = 2000
 MAX_FETCH_UIDS = 100
 MAX_MUTATION_UIDS = 500
+MAX_SUBQUERIES = 20
+"""How many queries an ``and`` or an ``or`` of a search may join."""
 
 # A frame header is one short line of JSON. Anything much longer means that the stream is not
 # what we think it is, and we must not buffer it without bound.
@@ -854,6 +856,19 @@ def q_or(*queries: Query) -> Query:
 
 def q_not(query: Query) -> Query:
     return {"not": query}
+
+
+def q_uids(uids: Iterable[int]) -> list[Query]:
+    """Queries that between them match exactly these UIDs: one for each run of numbers."""
+    queries: list[Query] = []
+    run: list[int] = []
+    for uid in sorted(set(uids)):
+        if run and uid == run[1] + 1:
+            run[1] = uid
+            continue
+        run = [uid, uid]
+        queries.append({"uid": run})
+    return queries
 
 
 def q_since(day: date | str) -> Query:
