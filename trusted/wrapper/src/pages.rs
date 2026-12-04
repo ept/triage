@@ -7,7 +7,15 @@
 //! interface except the text that is to be approved, which is shown as text. The buttons are
 //! links to addresses of the form `decision:<answer>`; the wrapper sees the attempt to follow
 //! one, takes the answer from it, and never loads anything.
+//!
+//! The text that is to be approved stands in a field in which the user can change it. The
+//! button that sends it submits that field as a form, to the address `decision:send`; the
+//! text as the user left it is then part of the address (`decision:send?text=...`), which is
+//! where the wrapper takes it from. That text is the user's own, typed into this window; it
+//! is held to the same rules as a text from the app before anything is sent (the gateway
+//! applies them when the decision is recorded).
 
+use crate::accounts::decode;
 use crate::links::Link;
 
 /// Escapes text for use in HTML, in element content and in attribute values.
@@ -39,16 +47,38 @@ pub enum Decision {
 }
 
 /// The decision that an address stands for, if it is one of those that the wrapper's pages
-/// link to. Anything else is not a decision.
+/// lead to. Anything else is not a decision. To send is a decision only together with the
+/// text that is to be sent (see [`text_to_send`]).
 pub fn decision_from_url(url: &str) -> Option<Decision> {
     match url {
-        "decision:send" => Some(Decision::Send),
         "decision:do-not-send" => Some(Decision::DoNotSend),
         "decision:open" => Some(Decision::Open),
         "decision:do-not-open" => Some(Decision::DoNotOpen),
+        _ => text_to_send(url).map(|_| Decision::Send),
+    }
+}
+
+/// More than the form of the approval page can produce: its field takes
+/// [`MAX_APPROVED_CHARACTERS`], each of which is at most twelve bytes in an address.
+const MAX_SEND_ADDRESS: usize = 256 * 1024;
+
+/// The text that the user approved, from the address that the form of the approval page
+/// leads to: `decision:send?text=<the text>`, with the text as a form encodes it. Line ends
+/// are as the form sends them; nothing about the text is checked here.
+pub fn text_to_send(url: &str) -> Option<String> {
+    if url.len() > MAX_SEND_ADDRESS {
+        return None;
+    }
+    let fields = decode(url.strip_prefix("decision:send?")?)?;
+    match fields.as_slice() {
+        [(name, text)] if name == "text" => Some(text.clone()),
         _ => None,
     }
 }
+
+/// The most characters that the gateway takes in a message for the coding agent. The field
+/// on the approval page takes no more; the gateway is what enforces it.
+pub const MAX_APPROVED_CHARACTERS: usize = 4000;
 
 const STYLE: &str = "
 :root { color-scheme: light dark; }
@@ -59,10 +89,19 @@ p { margin: 0 0 12px; max-width: 64em; }
 pre { font: 13px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap;
       overflow-wrap: anywhere; border: 1px solid GrayText; border-radius: 6px;
       padding: 12px; margin: 0 0 16px; max-height: 55vh; overflow: auto; }
-.buttons { display: flex; gap: 12px; justify-content: flex-end; }
-a.button { text-decoration: none; padding: 6px 18px; border-radius: 6px;
-           border: 1px solid GrayText; color: CanvasText; }
-a.button.default { background: Highlight; color: HighlightText; border-color: Highlight; }
+textarea { font: 13px/1.5 ui-monospace, Menlo, monospace; display: block; width: 100%;
+           box-sizing: border-box; min-height: 6em; resize: none; border: 1px solid GrayText;
+           border-radius: 6px; padding: 12px; margin: 0 0 16px; background: Canvas;
+           color: CanvasText; }
+/* The approval page fills its window: the field takes the room that is left, so that the
+   buttons below it are in sight whatever else the page says. */
+.fill { display: flex; flex-direction: column; height: calc(100vh - 48px); }
+.fill form { margin: 0; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.fill textarea { flex: 1; }
+.buttons { display: flex; gap: 12px; justify-content: flex-end; align-items: center; }
+.button { font: inherit; text-decoration: none; padding: 6px 18px; border-radius: 6px;
+          border: 1px solid GrayText; color: CanvasText; background: Canvas; cursor: pointer; }
+.button.default { background: Highlight; color: HighlightText; border-color: Highlight; }
 .note { color: GrayText; }
 .site { font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
 .error { color: #c0392b; font-weight: 600; }
@@ -80,24 +119,39 @@ pub(crate) fn page(title: &str, body: &str) -> String {
 }
 
 /// The page that asks whether a message may be sent to the coding agent. `what` describes the
-/// kind of message ("a request for a change to the app"); `text` is the message, exactly as it
-/// would be sent.
-pub fn approval_page(what: &str, text: &str) -> String {
+/// kind of message ("a request for a change to the app"); `text` is the message as it would
+/// be sent, in a field in which the user can change it. `problem`, if there is one, says why
+/// the text that the user approved a moment ago could not be sent; `text` is then that text.
+pub fn approval_page(what: &str, text: &str, problem: Option<&str>) -> String {
     let characters = text.chars().count();
+    let problem = match problem {
+        Some(problem) => format!(
+            "<p class=\"error\">Not sent: {}. This is the text as you left it; change it and \
+             send it again, or do not send it.</p>\n",
+            escape(problem)
+        ),
+        None => String::new(),
+    };
     page(
         "Send this to the coding agent?",
         &format!(
-            "<h1>The app wants to send {} to the coding agent</h1>\n\
+            "<div class=\"fill\">\n\
+             <h1>The app wants to send {} to the coding agent</h1>\n\
              <p>If you approve, the text below leaves this computer and is sent to a remote \
              model. Check that it contains nothing from your email that you want to keep \
-             private. Scroll to the end before you decide.</p>\n\
-             <pre>{}</pre>\n\
-             <p class=\"note\">{characters} characters. Closing this window does not send \
-             it.</p>\n\
+             private. You can change the text here: what is sent is the text as you leave \
+             it. Scroll to the end before you decide.</p>\n{problem}\
+             <form method=\"get\" action=\"decision:send\">\n\
+             <textarea name=\"text\" maxlength=\"{MAX_APPROVED_CHARACTERS}\" \
+             autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\">\n{}</textarea>\n\
+             <p class=\"note\">{characters} characters as shown; at most \
+             {MAX_APPROVED_CHARACTERS} can be sent. Closing this window does not send it.</p>\n\
              <div class=\"buttons\">\
              <a class=\"button default\" href=\"decision:do-not-send\">Do not send</a>\
-             <a class=\"button\" href=\"decision:send\">Send</a></div>",
+             <button class=\"button\" type=\"submit\">Send</button></div>\n</form>\n</div>",
             escape(what),
+            // The line end after the opening tag is not part of the text: a field drops one
+            // there, and so a text that begins with one keeps it.
             escape(text)
         ),
     )
@@ -225,42 +279,94 @@ mod tests {
 
     #[test]
     fn markup_in_the_text_is_shown_and_not_obeyed() {
-        let hostile = "</pre><script>alert(1)</script><a href=\"decision:send\">x</a>\
+        let hostile = "</textarea></form><script>alert(1)</script><a href=\"decision:send\">x</a>\
                        <img src='http://evil.example/?q' onerror=x>&lt;&amp;\0";
-        let page = approval_page("a bug report", hostile);
+        let page = approval_page("a bug report", hostile, None);
         let shown = body(&page);
         // The only elements are the fixed ones: nothing in the text opened or closed one.
-        // (h1, p, pre, p, div and two links, each opened and closed; then </body></html>.)
-        assert_eq!(shown.matches('<').count(), 2 * 7 + 2, "{shown}");
-        assert_eq!(shown.matches("<a ").count(), 2);
+        // (Two divs, h1, p, form, textarea, p, a link and a button, each opened and closed;
+        // then </body></html>.)
+        assert_eq!(shown.matches('<').count(), 2 * 9 + 2, "{shown}");
+        assert_eq!(shown.matches("<a ").count(), 1);
+        assert_eq!(shown.matches("<form ").count(), 1);
+        assert_eq!(shown.matches("<textarea ").count(), 1);
+        assert_eq!(shown.matches("<button ").count(), 1);
         assert_eq!(
             shown.matches("decision:send").count(),
             2,
-            "once as a link, once as text"
+            "once as where the form leads, once as text"
         );
-        assert_eq!(shown.matches("href=\"decision:send\"").count(), 1);
+        assert_eq!(shown.matches("action=\"decision:send\"").count(), 1);
         assert!(shown.contains(
-            "&lt;/pre&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;a href=&quot;decision:send&quot;"
+            "&lt;/textarea&gt;&lt;/form&gt;&lt;script&gt;alert(1)&lt;/script&gt;\
+             &lt;a href=&quot;decision:send&quot;"
         ));
-        assert!(shown.contains("onerror=x&gt;&amp;lt;&amp;amp;\u{FFFD}</pre>"));
-        // The kind of message is escaped as well, although it comes from a fixed list.
-        assert!(approval_page("<b>", "x").contains("send &lt;b&gt; to"));
+        assert!(shown.contains("onerror=x&gt;&amp;lt;&amp;amp;\u{FFFD}</textarea>"));
+        // The kind of message is escaped as well, although it comes from a fixed list, and
+        // so is the reason for which a text was not sent, which comes from the gateway.
+        let page = approval_page("<b>", "x", Some("<i>too long</i>"));
+        assert!(page.contains("send &lt;b&gt; to"));
+        assert!(page.contains("Not sent: &lt;i&gt;too long&lt;/i&gt;."));
     }
 
     #[test]
-    fn the_whole_text_is_on_the_page_with_its_length() {
+    fn the_whole_text_is_on_the_page_with_its_length_and_can_be_changed() {
         let text = format!("first line\n{}\nlast line", "x".repeat(5000));
-        let page = approval_page("a request for a change to the app", &text);
-        assert!(page.contains(&format!("<pre>{text}</pre>")));
-        assert!(page.contains("5021 characters."));
-        // Refusing is the button that stands out.
+        let page = approval_page("a request for a change to the app", &text, None);
+        // In a field, after the line end that a field drops.
+        assert!(page.contains(&format!(
+            "<textarea name=\"text\" maxlength=\"4000\" autocomplete=\"off\" \
+             autocapitalize=\"off\" spellcheck=\"false\">\n{text}</textarea>"
+        )));
+        assert!(page.contains("5021 characters as shown; at most 4000 can be sent."));
+        assert!(page.contains("what is sent is the text as you leave it"));
+        assert!(!page.contains("class=\"error\""));
+        // Refusing is the button that stands out, and needs no form.
         assert!(page.contains("<a class=\"button default\" href=\"decision:do-not-send\">"));
+        assert!(page.contains("<button class=\"button\" type=\"submit\">Send</button>"));
+        // A text that begins with a line end keeps it.
+        assert!(approval_page("a message", "\nx", None).contains("false\">\n\nx</textarea>"));
+    }
+
+    #[test]
+    fn the_text_to_send_is_the_one_field_of_the_form() {
+        // As a browser encodes a form: a space as +, a line end as CR LF, the rest as UTF-8.
+        let url = "decision:send?text=Please+add%0D%0Aa+button+%26+a+caf%C3%A9+%2B+1%3D1";
+        assert_eq!(
+            text_to_send(url).as_deref(),
+            Some("Please add\r\na button & a café + 1=1")
+        );
+        assert_eq!(decision_from_url(url), Some(Decision::Send));
+        assert_eq!(text_to_send("decision:send?text=").as_deref(), Some(""));
+        for other in [
+            "decision:send",
+            "decision:send?",
+            "decision:send?text",
+            "decision:send?other=x",
+            "decision:send?text=a&text=b",
+            "decision:send?text=a&more=b",
+            "decision:send?text=%zz",
+            "decision:send?text=%ff",
+            "decision:do-not-send?text=a",
+            "decision:open?text=a",
+            "decision:send#text=a",
+            "decision://send?text=a",
+            "Decision:send?text=a",
+        ] {
+            assert_eq!(text_to_send(other), None, "{other:?}");
+        }
+        let long = format!("decision:send?text={}", "x".repeat(MAX_SEND_ADDRESS));
+        assert_eq!(text_to_send(&long), None);
+        assert_eq!(decision_from_url(&long), None);
+        // Everything that the field can hold comes through: 4000 characters of four bytes.
+        let most = format!("decision:send?text={}", "%F0%9F%99%82".repeat(4000));
+        assert_eq!(text_to_send(&most).unwrap().chars().count(), 4000);
     }
 
     #[test]
     fn no_page_can_run_scripts_or_load_anything() {
         for page in [
-            approval_page("a message", "text"),
+            approval_page("a message", "text", Some("it <failed>")),
             status_page(
                 Phase::Starting,
                 &["one".into(), "<two>".into()],
@@ -280,6 +386,12 @@ mod tests {
                     + page.matches("href=\"accounts:list\"").count()
                     + page.matches("href=\"model:show\"").count()
             );
+            // The one form leads to a decision, which is taken from the address and never
+            // loaded.
+            assert_eq!(
+                page.matches("action=").count(),
+                page.matches("action=\"decision:send\"").count()
+            );
             assert!(
                 !page.contains("<two>") && !page.contains("<failed>") && !page.contains("<40>")
             );
@@ -288,7 +400,10 @@ mod tests {
 
     #[test]
     fn only_the_fixed_addresses_are_decisions() {
-        assert_eq!(decision_from_url("decision:send"), Some(Decision::Send));
+        assert_eq!(
+            decision_from_url("decision:send?text=x"),
+            Some(Decision::Send)
+        );
         assert_eq!(
             decision_from_url("decision:do-not-send"),
             Some(Decision::DoNotSend)
@@ -303,6 +418,8 @@ mod tests {
             "decision:Open",
             "decision:open?https://example.org/",
             "decision:open#",
+            // To send is a decision only with the text that is to be sent.
+            "decision:send",
             "decision:send ",
             "decision:Send",
             "decision:send?x",

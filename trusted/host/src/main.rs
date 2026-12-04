@@ -407,8 +407,15 @@ impl Frontend for Terminal {
         notify(text);
     }
 
-    fn approve(&self, kind: &str, text: &str) -> Result<bool, String> {
-        approve(kind, text)
+    fn approve(
+        &self,
+        kind: &str,
+        text: &str,
+        _problem: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        // The terminal does not offer to change the text (the application's window does),
+        // so there is never a changed text for the gateway to find fault with.
+        Ok(approve(kind, text)?.then(|| text.to_string()))
     }
 }
 

@@ -209,8 +209,11 @@ pub struct ChangeRequest {
     pub kind: ChangeRequestKind,
     pub state: ChangeRequestState,
     pub time: String,
-    /// Only shown on the control API.
+    /// Only shown on the control API, as long as the user has not changed it.
     pub text: String,
+    /// The user changed the text in the window that asked for their approval: `text` is
+    /// then what they approved, and no longer what the app submitted.
+    pub edited: bool,
     #[serde(skip)]
     created: Instant,
 }
@@ -403,6 +406,7 @@ impl Gateway {
             state: ChangeRequestState::Pending,
             time: now(),
             text,
+            edited: false,
             created: Instant::now(),
         };
         requests.order.push_back(request.id.clone());
@@ -433,7 +437,26 @@ impl Gateway {
     }
 
     /// Records the user's decision on a pending change request.
-    pub fn decide_change_request(&self, id: &str, approve: bool) -> ApiResult<ChangeRequest> {
+    ///
+    /// With `text`, the user approves that text in place of the one that the app submitted:
+    /// they changed it in the window that showed it to them. It is held to the same rules
+    /// as a text from the app, and if it breaks one, nothing is decided. The request then
+    /// says what was approved, also to the app, which is to show the user what was sent.
+    pub fn decide_change_request(
+        &self,
+        id: &str,
+        approve: bool,
+        text: Option<&str>,
+    ) -> ApiResult<ChangeRequest> {
+        let text = match text {
+            Some(_) if !approve => {
+                return Err(ApiError::bad_request(
+                    "a request that is not approved has no text to approve",
+                ));
+            }
+            Some(text) => Some(rules::validate_change_request_text(text)?),
+            None => None,
+        };
         let decided = {
             let mut requests = self.change_requests.lock().expect("change requests lock");
             requests.expire();
@@ -451,12 +474,19 @@ impl Gateway {
             } else {
                 ChangeRequestState::Rejected
             };
+            if let Some(text) = text
+                && text != request.text
+            {
+                request.text = text;
+                request.edited = true;
+            }
             request.clone()
         };
         self.events.push(json!({
             "kind": "change_request",
             "id": decided.id,
             "state": decided.state,
+            "edited": decided.edited,
         }));
         Ok(decided)
     }
@@ -638,11 +668,22 @@ mod tests {
             1
         );
 
-        let decided = gateway.decide_change_request(&request.id, true).unwrap();
+        let decided = gateway
+            .decide_change_request(&request.id, true, None)
+            .unwrap();
         assert_eq!(decided.state, ChangeRequestState::Approved);
         assert_eq!(decided.text, "Please add a button");
-        assert!(gateway.decide_change_request(&request.id, false).is_err());
-        assert!(gateway.decide_change_request("cr-unknown", true).is_err());
+        assert!(!decided.edited);
+        assert!(
+            gateway
+                .decide_change_request(&request.id, false, None)
+                .is_err()
+        );
+        assert!(
+            gateway
+                .decide_change_request("cr-unknown", true, None)
+                .is_err()
+        );
         assert_eq!(
             gateway.change_request(&request.id).unwrap().state,
             ChangeRequestState::Approved
@@ -662,6 +703,73 @@ mod tests {
                 .submit_change_request(ChangeRequestKind::Bug, "hid\u{200b}den")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_user_can_approve_a_text_that_they_have_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = gateway(dir.path());
+        let submit = |text: &str| {
+            gateway
+                .submit_change_request(ChangeRequestKind::Feature, text)
+                .unwrap()
+        };
+
+        // The text as the user left it is what was approved, with its line ends as ours.
+        let request = submit("Please add a button for Kim Example");
+        let decided = gateway
+            .decide_change_request(&request.id, true, Some("Please add\r\na button"))
+            .unwrap();
+        assert_eq!(decided.state, ChangeRequestState::Approved);
+        assert_eq!(decided.text, "Please add\na button");
+        assert!(decided.edited);
+        let stored = gateway.change_request(&request.id).unwrap();
+        assert_eq!(
+            (stored.text.as_str(), stored.edited),
+            ("Please add\na button", true)
+        );
+
+        // A text that comes back as it was is not a changed one.
+        let request = submit("Line one\nLine two");
+        let decided = gateway
+            .decide_change_request(&request.id, true, Some("Line one\r\nLine two"))
+            .unwrap();
+        assert_eq!(decided.text, "Line one\nLine two");
+        assert!(!decided.edited);
+
+        // What the user typed is held to the same rules as what the app submits. If it
+        // breaks one, nothing is decided: the request still waits, with the text it had.
+        let request = submit("Please add a button");
+        let long = "x".repeat(rules::MAX_CHANGE_REQUEST + 1);
+        for bad in ["", "  \n", "hid\u{200b}den", "bell\u{7}", long.as_str()] {
+            let error = gateway
+                .decide_change_request(&request.id, true, Some(bad))
+                .unwrap_err();
+            assert!(
+                matches!(error.code, "bad_request" | "forbidden"),
+                "{bad:?}: {}",
+                error.code
+            );
+        }
+        let waiting = gateway.change_request(&request.id).unwrap();
+        assert_eq!(waiting.state, ChangeRequestState::Pending);
+        assert_eq!(
+            (waiting.text.as_str(), waiting.edited),
+            ("Please add a button", false)
+        );
+
+        // A refusal has no text.
+        let error = gateway
+            .decide_change_request(&request.id, false, Some("something else"))
+            .unwrap_err();
+        assert_eq!(error.code, "bad_request");
+        assert_eq!(
+            gateway.change_request(&request.id).unwrap().state,
+            ChangeRequestState::Pending
+        );
+        gateway
+            .decide_change_request(&request.id, false, None)
+            .unwrap();
     }
 
     #[tokio::test]

@@ -443,11 +443,19 @@ async fn change_request_get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let request = gateway.change_request(&id)?;
-    Ok(Json(json!({
+    let mut answer = json!({
         "id": request.id,
         "kind": request.kind,
         "state": request.state,
-    })))
+        "edited": request.edited,
+    });
+    if request.edited {
+        // What the user made of the text before they approved it, so that the app can show
+        // what was sent. The user typed it into a window of the trusted base; the app
+        // learns nothing from it that the coding agent does not.
+        answer["text"] = json!(request.text);
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

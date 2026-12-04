@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::agent::{self, AgentEvent};
-use crate::control::Control;
+use crate::control::{Control, ControlError};
 use crate::deploy::{self, Outcome};
 use crate::docker::Docker;
 use crate::sandbox;
@@ -29,7 +29,17 @@ pub trait Frontend {
     /// Shows the exact text that the app wants to send to the coding agent, and asks the user
     /// whether to send it. `kind` is `feature`, `bug` or `reply`. This must not be shown inside
     /// the app's own web interface, which may be compromised.
-    fn approve(&self, kind: &str, text: &str) -> Result<bool, String>;
+    ///
+    /// The user may change the text before they approve it. The answer is the text that they
+    /// approve, as they left it, or `None` if they do not approve. `problem`, if there is
+    /// one, says why the text that they approved a moment ago cannot be sent; `text` is then
+    /// that text, for them to change again.
+    fn approve(
+        &self,
+        kind: &str,
+        text: &str,
+        problem: Option<&str>,
+    ) -> Result<Option<String>, String>;
 
     /// Whether the user has asked for everything to be stopped.
     fn stopping(&self) -> bool {
@@ -366,19 +376,21 @@ pub fn supervise(
             ) else {
                 continue;
             };
-            let approved = frontend.approve(kind, text)?;
-            // Nothing is sent unless the gateway has recorded the approval.
-            if let Err(error) = control.decide(id, approved) {
-                frontend.say(&format!(
-                    "Not sent: the gateway could not be told of the decision ({error}).\n"
-                ));
-                break;
-            }
-            if !approved {
-                frontend.say("Not sent.\n");
-                continue;
-            }
-            run_agent(docker, control, config, id, kind, text, frontend);
+            let text = match decide(control, frontend, id, kind, text)? {
+                Decided::Send(text) => text,
+                Decided::NotSent => {
+                    frontend.say("Not sent.\n");
+                    continue;
+                }
+                // Nothing is sent unless the gateway has recorded the approval.
+                Decided::Unrecorded(error) => {
+                    frontend.say(&format!(
+                        "Not sent: the gateway could not be told of the decision ({error}).\n"
+                    ));
+                    break;
+                }
+            };
+            run_agent(docker, control, config, id, kind, &text, frontend);
             let healthy = || control.wait_until_app_is_healthy(Duration::from_secs(90));
             let message = match deploy::deploy(docker, layout, state, false, &healthy) {
                 Ok(outcome) => report(&outcome),
@@ -387,6 +399,61 @@ pub fn supervise(
             settings::write(state_path, state)?;
             frontend.say(&format!("{message}\n"));
             control.push_coding_event(Some(id), "status", &message).ok();
+        }
+    }
+}
+
+/// What became of a message that the app wants to send to the coding agent.
+enum Decided {
+    /// The user approved this text, and the gateway has recorded that.
+    Send(String),
+    NotSent,
+    /// The gateway did not take the decision, for the reason given.
+    Unrecorded(String),
+}
+
+/// Asks the user about a message for the coding agent, and has the gateway record the answer.
+///
+/// The user may have changed the text. What they approve is held to the same rules as what
+/// the app submits (plain text, of limited length, with nothing invisible in it); the
+/// gateway applies them, and if the text breaks one, the user is shown why and asked again,
+/// with the text as they left it. What is sent in the end is the text that the gateway has
+/// recorded as approved, and nothing else.
+fn decide(
+    control: &Control,
+    frontend: &dyn Frontend,
+    id: &str,
+    kind: &str,
+    text: &str,
+) -> Result<Decided, String> {
+    let mut shown = text.to_string();
+    let mut problem: Option<String> = None;
+    loop {
+        let Some(answer) = frontend.approve(kind, &shown, problem.as_deref())? else {
+            return Ok(match control.decide(id, false, None) {
+                Ok(_) => Decided::NotSent,
+                Err(error) => Decided::Unrecorded(error.to_string()),
+            });
+        };
+        // A form sends line ends in its own way; the gateway keeps them as the app wrote
+        // them. A text that only differs in that has not been changed.
+        let answer = answer.replace("\r\n", "\n");
+        let changed = (answer != text).then_some(answer.as_str());
+        match control.decide(id, true, changed) {
+            Ok(recorded) => {
+                let unchanged = if changed.is_some() { &answer } else { text };
+                return Ok(Decided::Send(
+                    recorded.unwrap_or_else(|| unchanged.to_string()),
+                ));
+            }
+            Err(ControlError::Refused {
+                status: 400 | 403,
+                message,
+            }) if changed.is_some() => {
+                problem = Some(message);
+                shown = answer;
+            }
+            Err(error) => return Ok(Decided::Unrecorded(error.to_string())),
         }
     }
 }
@@ -484,7 +551,14 @@ mod tests {
                 let mut content = vec![0; length];
                 reader.read_exact(&mut content).unwrap();
                 let request = request_line.trim_end().trim_end_matches(" HTTP/1.1");
-                let body = if request.ends_with("/status") {
+                let sent: Value = serde_json::from_slice(&content).unwrap_or(Value::Null);
+                // As the gateway: a text that breaks its rules decides nothing.
+                let too_long = sent["text"].as_str().is_some_and(|text| text.len() > 60);
+                let body = if request.ends_with("/decision") && too_long {
+                    json!({"error": {"code": "bad_request", "message": "the text is too long"}})
+                } else if request.ends_with("/decision") {
+                    json!({"id": "cr-7", "text": sent["text"].as_str().unwrap_or(TEXT)})
+                } else if request.ends_with("/status") {
                     json!({
                         "pending_change_requests": 1,
                         "deletion_warnings":
@@ -496,12 +570,11 @@ mod tests {
                     json!({})
                 }
                 .to_string();
-                seen.lock().unwrap().push((
-                    request.to_string(),
-                    serde_json::from_slice(&content).unwrap_or(Value::Null),
-                ));
+                seen.lock().unwrap().push((request.to_string(), sent));
                 let outcome = if request.ends_with("/decision") && !records_decisions {
                     "500 Internal Server Error"
+                } else if request.ends_with("/decision") && too_long {
+                    "400 Bad Request"
                 } else {
                     "200 OK"
                 };
@@ -519,9 +592,13 @@ mod tests {
     /// Answers every question with `answer`, and asks for a stop once it has been asked.
     struct Scripted {
         answer: bool,
+        /// What the user makes of the text, one for each time they are asked; when these
+        /// run out, they leave the text as it is shown.
+        edits: RefCell<Vec<String>>,
         said: RefCell<Vec<String>>,
         warned: RefCell<Vec<String>>,
         asked: RefCell<Vec<(String, String)>>,
+        problems: RefCell<Vec<Option<String>>>,
         done: Cell<bool>,
     }
 
@@ -529,11 +606,19 @@ mod tests {
         fn new(answer: bool) -> Self {
             Scripted {
                 answer,
+                edits: RefCell::default(),
                 said: RefCell::default(),
                 warned: RefCell::default(),
                 asked: RefCell::default(),
+                problems: RefCell::default(),
                 done: Cell::new(false),
             }
+        }
+
+        fn editing(edits: &[&str]) -> Self {
+            let frontend = Scripted::new(true);
+            *frontend.edits.borrow_mut() = edits.iter().map(|edit| edit.to_string()).collect();
+            frontend
         }
     }
 
@@ -546,12 +631,24 @@ mod tests {
             self.warned.borrow_mut().push(text.to_string());
         }
 
-        fn approve(&self, kind: &str, text: &str) -> Result<bool, String> {
+        fn approve(
+            &self,
+            kind: &str,
+            text: &str,
+            problem: Option<&str>,
+        ) -> Result<Option<String>, String> {
             self.asked
                 .borrow_mut()
                 .push((kind.to_string(), text.to_string()));
+            self.problems.borrow_mut().push(problem.map(str::to_string));
             self.done.set(true);
-            Ok(self.answer)
+            let mut edits = self.edits.borrow_mut();
+            let edited = if edits.is_empty() {
+                text.to_string()
+            } else {
+                edits.remove(0)
+            };
+            Ok(self.answer.then_some(edited))
         }
 
         fn stopping(&self) -> bool {
@@ -819,6 +916,72 @@ mod tests {
             said.contains("Not sent: the gateway could not be told"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_text_that_the_user_changed_is_what_is_recorded_and_sent() {
+        let (port, requests) = gateway();
+        let directory = tempfile::tempdir().unwrap();
+        let docker = FakeDocker::default();
+        // The form sends its line ends as CR LF.
+        let frontend = Scripted::editing(&["Please add a dark mode,\r\nfor the evening."]);
+        supervise(&docker, &mut running(port, directory.path()), &frontend).unwrap();
+
+        let changed = "Please add a dark mode,\nfor the evening.";
+        assert_eq!(
+            sent(&requests, "/change-requests/cr-7/decision"),
+            vec![json!({"approve": true, "text": changed})]
+        );
+        assert_eq!(*docker.inputs.borrow(), vec![changed.to_string()]);
+        assert_eq!(*frontend.problems.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn a_changed_text_that_breaks_the_rules_is_shown_again_with_the_reason() {
+        let (port, requests) = gateway();
+        let directory = tempfile::tempdir().unwrap();
+        let docker = FakeDocker::default();
+        let long = format!("{TEXT} {}", "And more. ".repeat(10));
+        let frontend = Scripted::editing(&[&long, "Please add a dark mode, soon."]);
+        supervise(&docker, &mut running(port, directory.path()), &frontend).unwrap();
+
+        // Asked twice: the second time with what they had written, and why it was not sent.
+        assert_eq!(
+            *frontend.asked.borrow(),
+            vec![
+                ("feature".to_string(), TEXT.to_string()),
+                ("feature".to_string(), long.clone())
+            ]
+        );
+        assert_eq!(
+            *frontend.problems.borrow(),
+            vec![None, Some("the text is too long".to_string())]
+        );
+        assert_eq!(
+            sent(&requests, "/change-requests/cr-7/decision"),
+            vec![
+                json!({"approve": true, "text": long}),
+                json!({"approve": true, "text": "Please add a dark mode, soon."})
+            ]
+        );
+        assert_eq!(
+            *docker.inputs.borrow(),
+            vec!["Please add a dark mode, soon.".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_text_that_is_put_back_as_it_was_counts_as_unchanged() {
+        let (port, requests) = gateway();
+        let directory = tempfile::tempdir().unwrap();
+        let docker = FakeDocker::default();
+        let frontend = Scripted::editing(&[TEXT]);
+        supervise(&docker, &mut running(port, directory.path()), &frontend).unwrap();
+        assert_eq!(
+            sent(&requests, "/change-requests/cr-7/decision"),
+            vec![json!({"approve": true})]
+        );
+        assert_eq!(*docker.inputs.borrow(), vec![TEXT.to_string()]);
     }
 
     #[test]

@@ -167,6 +167,9 @@ async fn change_requests(
 #[serde(deny_unknown_fields)]
 struct Decision {
     approve: bool,
+    /// The text that the user approves, if they changed what the app had submitted.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 async fn decide(
@@ -174,7 +177,7 @@ async fn decide(
     Path(id): Path<String>,
     Input(decision): Input<Decision>,
 ) -> ApiResult<Json<Value>> {
-    let request = gateway.decide_change_request(&id, decision.approve)?;
+    let request = gateway.decide_change_request(&id, decision.approve, decision.text.as_deref())?;
     Ok(Json(json!(request)))
 }
 

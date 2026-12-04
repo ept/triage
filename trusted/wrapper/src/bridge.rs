@@ -20,12 +20,16 @@ pub enum Request {
     /// A warning that the user must not miss.
     Warn(String),
     /// A message that the app wants to send to the coding agent. `what` says what kind of
-    /// message it is; `text` is the message in full. The answer is sent through `answer`:
-    /// true to send it. Dropping `answer` without using it means no.
+    /// message it is; `text` is the message in full, which the user may change; `problem`
+    /// says why the text that they approved before could not be sent, if that is why they
+    /// are asked again. The answer is sent through `answer`: the text to send, as the user
+    /// left it, or `None` for not sending anything. Dropping `answer` without using it
+    /// means no.
     Approve {
         what: String,
         text: String,
-        answer: mpsc::Sender<bool>,
+        problem: Option<String>,
+        answer: mpsc::Sender<Option<String>>,
     },
 }
 
@@ -52,18 +56,24 @@ impl<F: Fn(Request)> Frontend for Bridge<F> {
         (self.deliver)(Request::Warn(text.to_string()));
     }
 
-    fn approve(&self, kind: &str, text: &str) -> Result<bool, String> {
+    fn approve(
+        &self,
+        kind: &str,
+        text: &str,
+        problem: Option<&str>,
+    ) -> Result<Option<String>, String> {
         if self.stopping() {
-            return Ok(false);
+            return Ok(None);
         }
         let (answer, wait) = mpsc::channel();
         (self.deliver)(Request::Approve {
             what: describe_kind(kind).to_string(),
             text: text.to_string(),
+            problem: problem.map(str::to_string),
             answer,
         });
         // An error means that nobody will answer any more (the windows are gone): not sent.
-        Ok(wait.recv().unwrap_or(false))
+        Ok(wait.recv().unwrap_or(None))
     }
 
     fn stopping(&self) -> bool {
@@ -77,7 +87,9 @@ mod tests {
 
     use super::*;
 
-    fn bridge(answer: Option<bool>) -> (Bridge<impl Fn(Request)>, Arc<AtomicBool>) {
+    /// A bridge whose user answers every question with `answer`: a text to send, no, or
+    /// nothing at all.
+    fn bridge(answer: Option<Option<&'static str>>) -> (Bridge<impl Fn(Request)>, Arc<AtomicBool>) {
         let stop = Arc::new(AtomicBool::new(false));
         let deliver = move |request| {
             if let Request::Approve {
@@ -85,7 +97,7 @@ mod tests {
             } = request
                 && let Some(answer) = answer
             {
-                channel.send(answer).unwrap();
+                channel.send(answer.map(str::to_string)).unwrap();
             }
             // Otherwise the request is dropped unanswered, as when the window is closed.
         };
@@ -94,22 +106,31 @@ mod tests {
 
     #[test]
     fn the_answer_is_the_users() {
-        assert_eq!(bridge(Some(true)).0.approve("feature", "text"), Ok(true));
-        assert_eq!(bridge(Some(false)).0.approve("feature", "text"), Ok(false));
+        // The text that they approved, which need not be the one that they were shown.
+        assert_eq!(
+            bridge(Some(Some("my text")))
+                .0
+                .approve("feature", "text", None),
+            Ok(Some("my text".to_string()))
+        );
+        assert_eq!(
+            bridge(Some(None)).0.approve("feature", "text", None),
+            Ok(None)
+        );
     }
 
     #[test]
     fn no_answer_means_no() {
-        assert_eq!(bridge(None).0.approve("bug", "text"), Ok(false));
+        assert_eq!(bridge(None).0.approve("bug", "text", None), Ok(None));
     }
 
     #[test]
     fn nothing_is_asked_once_the_user_has_quit() {
-        let (bridge, stop) = bridge(Some(true));
+        let (bridge, stop) = bridge(Some(Some("text")));
         assert!(!bridge.stopping());
         stop.store(true, Ordering::SeqCst);
         assert!(bridge.stopping());
-        assert_eq!(bridge.approve("feature", "text"), Ok(false));
+        assert_eq!(bridge.approve("feature", "text", None), Ok(None));
     }
 
     #[test]
@@ -121,12 +142,17 @@ mod tests {
         );
         bridge.say("Starting the gateway ...");
         bridge.warn("40 messages were moved to the trash.");
-        bridge.approve("reply", "Yes, please do.").unwrap();
+        bridge.approve("reply", "Yes, please do.", None).unwrap();
+        bridge
+            .approve("reply", "Yes, please do it.", Some("the text is too long"))
+            .unwrap();
         let seen = seen.borrow();
         assert_eq!(seen[0], "Say(\"Starting the gateway ...\")");
         assert_eq!(seen[1], "Warn(\"40 messages were moved to the trash.\")");
         assert!(seen[2].starts_with(
-            "Approve { what: \"a reply to the coding agent\", text: \"Yes, please do.\""
+            "Approve { what: \"a reply to the coding agent\", text: \"Yes, please do.\", \
+             problem: None"
         ));
+        assert!(seen[3].contains("problem: Some(\"the text is too long\")"));
     }
 }

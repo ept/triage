@@ -282,8 +282,13 @@ that is sent. At most 5 requests can be pending at a time; a further one is `for
 
 ### `GET /v1/change-requests/<id>`
 
-`{"id": "...", "kind": "feature", "state": "pending"}` where `state` is `pending`, `approved`,
-`rejected`, or `expired`.
+`{"id": "...", "kind": "feature", "state": "pending", "edited": false}` where `state` is
+`pending`, `approved`, `rejected`, or `expired`.
+
+The user may change the text in the dialog before they approve it. The request then has
+`"edited": true` and a field `text` with what they approved, which is what was sent to the
+coding agent; the app shows that in place of what it submitted. (A gateway from before
+December 2026 has neither field, and no such dialog.)
 
 ### `GET /v1/coding/events?after=<seq>&wait=<seconds>`
 
@@ -326,7 +331,9 @@ events:
 ```
 
 Kinds: `accounts_changed` (the account list was changed by the user), `deletion_rate` (the user
-has been warned about a high deletion rate), `change_request` (with `id` and the new `state`).
+has been warned about a high deletion rate), `change_request` (with `id`, the new `state`, and
+`edited`: whether the user changed the text before approving it; the text itself is asked for
+with `GET /v1/change-requests/<id>`).
 
 Host listeners
 --------------
@@ -347,8 +354,12 @@ header is not a loopback address are rejected, to defeat DNS rebinding.
 * `GET /control/v1/status` — the last error of each account, deletion rate warnings, whether an
   LLM is configured, and the number of pending change requests.
 * `GET /control/v1/change-requests?state=pending` — change requests including their full text.
-* `POST /control/v1/change-requests/<id>/decision` — `{"approve": true}`. The wrapper app then
-  delivers the approved text to the coding sandbox itself.
+* `POST /control/v1/change-requests/<id>/decision` — `{"approve": true}`, or
+  `{"approve": true, "text": "..."}` if the user changed the text in the dialog: `text` is then
+  what they approve. It is held to the same rules as the text of a submitted request
+  (`bad_request` or `forbidden` otherwise, and nothing is decided). The response is the
+  request with the text that is approved. The wrapper app then delivers that text to the
+  coding sandbox itself.
 * `POST /control/v1/coding/events` — `{"request_id": ..., "kind": ..., "text": ...}`, appended to
   the coding events that the app can read.
 

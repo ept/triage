@@ -217,10 +217,24 @@ impl Control {
             .unwrap_or_default())
     }
 
-    pub fn decide(&self, id: &str, approve: bool) -> Result<(), String> {
+    /// Records the user's decision on a message for the coding agent. `text` is what the
+    /// user approves if they changed what the app had submitted; the gateway holds it to
+    /// the rules for such a message, and refuses the decision (status 400 or 403) if it
+    /// breaks one. Returns the text that is approved, as the gateway has recorded it (none
+    /// from a gateway that does not say, or for a refusal).
+    pub fn decide(
+        &self,
+        id: &str,
+        approve: bool,
+        text: Option<&str>,
+    ) -> Result<Option<String>, ControlError> {
         let path = format!("/control/v1/change-requests/{id}/decision");
-        self.call("POST", &path, Some(&json!({"approve": approve})))
-            .map(|_| ())
+        let mut decision = json!({"approve": approve});
+        if let Some(text) = text {
+            decision["text"] = json!(text);
+        }
+        let recorded = self.try_call("POST", &path, Some(&decision))?;
+        Ok(recorded["text"].as_str().map(str::to_string))
     }
 
     pub fn push_coding_event(

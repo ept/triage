@@ -56,7 +56,7 @@ enum Message {
     /// and was stopped. If it is a link, the user is asked whether to open it in the browser.
     Leaving(String),
     /// The user chose an answer in the window with this id (an approval, or a link).
-    Decided(WindowId, Decision),
+    Decided(WindowId, Decision, Option<String>),
     /// The user wants the window with the mail accounts (from the menu).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ShowAccounts,
@@ -130,7 +130,9 @@ fn open_own(
         let (id, wake) = (window.id(), wake.clone());
         view::own_page(html, move |url| {
             if let Some(decision) = pages::decision_from_url(url) {
-                wake.send_event(Message::Decided(id, decision)).ok();
+                // With a decision to send comes the text that the user approved.
+                let text = pages::text_to_send(url);
+                wake.send_event(Message::Decided(id, decision, text)).ok();
             } else if url.starts_with("accounts:") || url.starts_with("model:") {
                 wake.send_event(Message::Settings(id, url.to_string())).ok();
             }
@@ -344,7 +346,7 @@ struct Windows {
     /// The address to load in the app's window as soon as the window is confined.
     waiting_to_load: Option<String>,
     /// Open questions: the window, and where the answer goes. Dropping an entry answers no.
-    questions: HashMap<WindowId, (Pane, mpsc::Sender<bool>)>,
+    questions: HashMap<WindowId, (Pane, mpsc::Sender<Option<String>>)>,
     warnings: HashMap<WindowId, Pane>,
     /// The question about a link, if one is open: its window, and the link if it may be
     /// opened (a window without one only says why a link was not opened).
@@ -389,11 +391,16 @@ impl Windows {
                     self.warnings.insert(pane.window.id(), pane);
                 }
             }
-            Message::Ui(Request::Approve { what, text, answer }) => {
+            Message::Ui(Request::Approve {
+                what,
+                text,
+                problem,
+                answer,
+            }) => {
                 if self.quitting {
                     return false; // dropping `answer` says no
                 }
-                let html = pages::approval_page(&what, &text);
+                let html = pages::approval_page(&what, &text, problem.as_deref());
                 let title = "Send this to the coding agent?";
                 // If the window cannot be opened, `answer` is dropped: not sent.
                 if let Ok(pane) = open_own(target, title, (720.0, 560.0), html, &self.wake) {
@@ -437,9 +444,12 @@ impl Windows {
                     pane.webview.load_html(&html).ok();
                 }
             }
-            Message::Decided(id, decision) => {
+            Message::Decided(id, decision, text) => {
                 if let Some((_pane, answer)) = self.questions.remove(&id) {
-                    answer.send(decision == Decision::Send).ok();
+                    // Only the decision to send has a text; anything else sends nothing.
+                    answer
+                        .send(text.filter(|_| decision == Decision::Send))
+                        .ok();
                 } else if self.link_window() == Some(id) {
                     self.link_decided(target, decision);
                 }

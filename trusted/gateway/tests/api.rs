@@ -499,7 +499,7 @@ async fn change_requests_go_nowhere_without_approval() {
     let seen = gateway.get(&format!("/v1/change-requests/{id}")).await;
     assert_eq!(
         seen,
-        json!({"id": id, "kind": "feature", "state": "pending"})
+        json!({"id": id, "kind": "feature", "state": "pending", "edited": false})
     );
 
     // The sandbox cannot approve its own request.
@@ -549,6 +549,72 @@ async fn change_requests_go_nowhere_without_approval() {
     let events = gateway.get("/v1/events").await;
     assert_eq!(events["events"][0]["kind"], "change_request", "{events}");
     assert_eq!(events["events"][0]["state"], "approved");
+    assert_eq!(events["events"][0]["edited"], false);
+
+    // The user may change the text in the window that asks them, and approve that. The
+    // app is told what was approved; a text that breaks the rules decides nothing.
+    let (_, submitted) = gateway
+        .call(
+            "/v1/change-requests",
+            json!({"kind": "feature", "text": "Please fix the search for Kim Example"}),
+        )
+        .await;
+    let id = submitted["id"].as_str().unwrap().to_string();
+    let decide = |body: Value| {
+        gateway
+            .control(
+                reqwest::Method::POST,
+                &format!("/control/v1/change-requests/{id}/decision"),
+            )
+            .json(&body)
+            .send()
+    };
+    for (body, expected) in [
+        (
+            json!({"approve": true, "text": "zero\u{200b}width"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({"approve": true, "text": "x".repeat(4001)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"approve": false, "text": "Please fix the search"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"approve": true, "words": "Please fix the search"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            decide(body.clone()).await.unwrap().status(),
+            expected,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        gateway.get(&format!("/v1/change-requests/{id}")).await,
+        json!({"id": id, "kind": "feature", "state": "pending", "edited": false})
+    );
+    let decided = decide(json!({"approve": true, "text": "Please fix\r\nthe search"}))
+        .await
+        .unwrap();
+    assert_eq!(decided.status(), StatusCode::OK);
+    let decided: Value = decided.json().await.unwrap();
+    assert_eq!(decided["text"], "Please fix\nthe search");
+    assert_eq!(
+        gateway.get(&format!("/v1/change-requests/{id}")).await,
+        json!({"id": id, "kind": "feature", "state": "approved", "edited": true,
+               "text": "Please fix\nthe search"})
+    );
+    let events = gateway.get("/v1/events").await;
+    assert_eq!(events["events"][1]["edited"], true, "{events}");
+    assert_eq!(
+        events["events"][1].get("text"),
+        None,
+        "the text is asked for, not broadcast"
+    );
 
     // Text that could hide something from the user is refused outright.
     for text in [
