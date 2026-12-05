@@ -50,6 +50,7 @@ This is an early version. What exists, and how far it has been tested:
 | App: sync, parsing, search   | Implemented; tested against the real gateway and Dovecot               |
 | App: assistant, policy, analysis, web interface | Implemented; tested with a scripted stand-in for the model, and in a browser through the real gateway's relay. With a real model it has been tried on made-up mail only (see "Trying a model" below): with a small model, and on a Mac with a model of 20B parameters (December 2026, six rounds). In the fifth round that model passed `question`, `action`, `attachment`, `app-change`, `internships`, `analysis`, and three times out of three `later-chat` (the assistant's search gives the newest first since the fourth round) and `policy-inbox`. Three scenarios it did not pass, and what was changed for them has not been tried with it since. In `policy-button` (once of three) and in `later`, it wrote every draft that a rule asked for and did not always arrange what the same rule says is to happen later, or asked for it without the number of days and was refused. The number of days can no longer be left out of such a request, and where the model has arranged nothing, it is now asked in a fixed form what the policy says for later; a message that arrives is also first held against the question whether a rule applies, as mail that is there has been since the fourth round. In `full-inbox` the step that sorts requests did not recognise the request, the model then went through the messages that had a word of its choosing, and missed four of seven; the tool for going through messages takes no such word any more. The button "Apply to the inbox now" has been used on real mail twice, on an inbox of about two hundred messages (about ten minutes, the first time), with the right result "on the whole" and "mostly"; since the fifth round it goes through all of them itself and ends with one line whose numbers add up. Asked what you had sent to an address, it found nothing though your mail program did: the messages were older than the three months that are kept here, and the model had named the folder with its account in front, which no folder is called. The assistant now looks on the mail server for older mail, and knows a folder by that name too (scenario `older`; not tried with that model). The small model passes all of these scenarios as they are now. Later in December 2026: a rule of yours that archives a message and drafts a reply often left the message archived and no reply. The models tried do it in the order in which the rule says it, and the app forgot a message once it had moved it, so the draft was refused, and the refusal was not shown. A moved message stays known now, and a reply that could not be drafted is said (scenario `policy-reply`: the small model moves first, then drafts, for each of four messages, and passes; not tried with your model). A message for the coding agent that follows other things in a conversation now comes with a few sentences about them, written by the model (scenario `app-change-context`). A sixth round on the Mac, with all of this: the 20B model passed `later`, `policy-button`, `policy-reply` (move first, then the draft, for 16 messages of 16) and `full-inbox` four times out of four, and `older` and `sent` once; on real mail the rule that archives and drafts left no message without its reply. What it showed besides, and what was changed for it and has not been tried with that model since: the sentences for the coding agent named the sender and said what the message was about, every time, though the model had been told not to (it is no longer shown the assistant's answers or what a step found, and the names and subjects that the conversation knows are taken out of what it writes); done with a message that it had deleted as the policy says, the model three times of eight made one more call that made no sense (once a draft reply that said "Skipped", which is refused now), and once wrote something that its server could not read, which ended the run through the inbox (now it is asked once more, and one message that it fails on no longer ends the run); asked to flag a message "once I have replied", it once waited for a draft, was told to write the draft first, and wrote one (it is told now what to wait for instead); and one recent message to an address was enough for older mail to that address not to be looked for (the mail server is now asked whenever what is found here could be taken for everything) |
 | Host tool `triage`           | Implemented; its logic is unit-tested. On macOS (December 2026) the wrapper app, which starts everything with the same code as `triage up`, runs the three sandboxes in Docker, and `triage down` removes them, and ends a model server that was left behind. `triage model-server`, which listens for the model's server, ends that server when it is itself ended with SIGTERM or SIGHUP (fourth round; before that the server was left running). `triage up` itself, with a browser, is not among the things that were tried then |
+| `Makefile`                   | `make` and `make install` have been run on Linux only (December 2026), with stand-ins for Docker and for the macOS tools that make the application; the steps that they run are the ones that were run by hand on macOS before. Not yet run on a Mac |
 | Container images             | Built with Docker on macOS, and in use there. Looked at while running (December 2026): the email sandbox runs as an ordinary user with a read-only file system, without capabilities, without published ports and without the Docker socket, on an internal network that it shares with the gateway only; from inside it the gateway is reachable, and the internet and the Mac are not, by number or by name |
 | LLM sandbox profile          | Tried on macOS 27.2 (December 2026, two rounds) with a probe program in place of the server. Refused, as intended: connections by TCP and UDP (also to this machine), looking up a host name, asking Launch Services to open an address (no browser tab appeared), reading the home directory outside the model directory, writing outside temporary directories, starting other programs, listening on another port. The real server (llama.cpp build 12774, a model with 20B parameters) runs in the sandbox at about 34 tokens per second, listening on 127.0.0.1 only. **Since then** the profile has changed in two ways. It refuses the lookup of every system service except the one that compiles programs for the GPU, and a few more things; the server ran like that in a test, for a few minutes. And it allows no network at all: the tests had shown that a program in the sandbox could listen on the server's port on all interfaces (a rule for listening names a port, not an address), so the server now listens on a Unix socket, and a relay outside the sandbox listens on the port, on 127.0.0.1 only, and passes connections on. A sandbox without network and with a socket was tried on macOS with the real server, at full speed. **Third round (macOS 27.2.1):** the profile as it is now passes every probe, including that the sandbox can listen on its one socket and on no other, and on no port; the real server runs in it behind the relay at the same speed (34 tokens per second, also after ten minutes without a request), answers piece by piece, and nothing but the relay listens, on 127.0.0.1. It has not been watched for longer than that. **Fourth round (macOS 27.2.1):** with that profile every start of the server paused for seven to eight seconds before it loaded the model, having its programs for the GPU compiled again each time: in the sandbox Metal could not find the user's directory for caches. With one of two services in reach the pause was gone (0.08 seconds), each tried alone in a copy of the profile; the other nine that the server asks for made no difference. The profile now allows one of them, `com.apple.bsd.dirhelper`, which makes that directory when it is missing, and still refuses the other, which answers questions about user accounts. **Fifth round (macOS 27.2.1):** with the profile as it is now, three starts of the server paused for 0.03 to 0.14 seconds, and it was listening after one to three seconds; in the sandbox a program is told the same directory for caches as outside it, and gets an error instead if the line for `dirhelper` is taken out; entries in Metal's part of that directory were written while the servers started (seen by their times; nobody has read them, and other programs use Metal too); and asking Launch Services to open an address still fails. **Not achieved:** for kinds of operation that the profile does not name (devices, shared memory and the like) it still starts from "everything allowed". The system's log does not record everything the sandbox refuses |
 | Wrapper app `email-triage`   | First version (see "The wrapper app" below). Its windows, the approval of a request and the confinement of the web view have been tried on Linux with stand-ins for Docker and the gateway. On macOS (WebKit 22625.2.8) its self-test failed twice and passes now, and the wrapper starts, runs the self-test by itself, starts the local model's server, shows the app, and keeps running across sleep. Opening links from emails in the browser (after asking), the window for the mail accounts, and starting and stopping the local model's server (with stand-ins for `sandbox-exec` and `llama-server`) have been tried on Linux. Confirmed on macOS 27.2 (December 2026, WebKit 22625.2.8): the self-test passes and its control fails as it should; `make-app.sh` makes an application that is signed, starts from the Finder and passes `--check`; the app shows the model loading and then ready; copy and paste; a link opens in the browser after the wrapper has asked, and the app's window stays where it is; the accounts window; the "Local Model ..." window stops and starts the server; Cmd-R; quitting or closing the window removes the containers and ends the model's server within seconds. Confirmed there in a second round (macOS 27.2.1): the self-test runs as a step of `make-app.sh` and passes; a change request appears in a window of the wrapper with its exact text, and shows in the chat as rejected when the window is closed, or as approved, with the coding agent's answer below it; when the wrapper is killed, the model's server ends within a second; when the process that watches over the server is killed with it, the server stays, and is ended by `triage down` or at the next start. In both cases the containers stay; `triage down` removes them, and the application starts again with them there. Confirmed in a third round, with the server on a Unix socket: the application starts its server, only the application listens (on 127.0.0.1), the socket is in a directory of its own under the user's temporary directory that only the user can enter, and quitting removes containers, server and directory within seconds. Since then (December 2026) the text in the approval window can be changed before it is approved; that has been tried on Linux, in a real web view with stand-ins for Docker and the gateway. On the Mac (sixth round) the window shows the text in a field that can be typed into, and not sending works; sending a changed text was refused there with "unknown field `text`", which is what a gateway image from before the change answers (the image is rebuilt by `triage build-gateway`, not by `make-app.sh`), so it has yet to be seen working there |
@@ -100,20 +101,37 @@ agent did, fetch into the reviewed copy (`git -C ~/src/triage-trusted fetch`) an
 ### 2. Build the trusted base from the reviewed copy
 
 ```sh
-cd ~/src/triage-trusted/trusted
-cargo install --locked --path host      # installs the `triage` command
+cd ~/src/triage-trusted
+make install                            # builds and installs everything; Docker must be running
 triage init --repo ~/src/triage
-triage build-gateway                    # builds the gateway image from this reviewed copy
 ```
 
+`make install` does everything that is built on the Mac itself, one thing after the other:
+
+| What                          | By hand, from the reviewed copy                          |
+|-------------------------------|----------------------------------------------------------|
+| The `triage` command          | `cargo install --locked --path trusted/host`             |
+| The gateway image             | `triage build-gateway`                                   |
+| The coding sandbox image      | `docker build --tag triage-coding:local coding`          |
+| The application (see "The wrapper app" below) | `trusted/wrapper/make-app.sh`            |
+
+It builds all of them before it installs any, so that one that does not build leaves the
+others as they were. `make` alone builds them and installs nothing. (The app that runs in the
+email sandbox is not among them: `triage up` and the application build it from what is committed
+in the working copy, each time they start.)
+
 When the trusted base changes upstream or the coding agent proposes a change to `trusted/`,
-review the difference in the reviewed copy, then repeat this step. Nothing else ever rebuilds it.
-The trusted base is three things that are built one by one: the `triage` command
-(`cargo install`), the gateway image (`triage build-gateway`), and, if you use it, the wrapper
-application (`make-app.sh`, below). Rebuild all of them from the same reviewed copy, and start
-the application again afterwards. A window that is newer than the gateway asks it for
-things that it does not know: the changed text of a request for the coding agent, for one,
-is then refused with "unknown field `text`".
+to `coding/` or to the `Makefile`, review the difference in the reviewed copy, then run
+`make install` there again, and start the application (or `triage up`) again: what is running
+stays as it was until then. Nothing else ever rebuilds the trusted base. When in doubt whether
+something has to be rebuilt, run it: what has not changed is not built again. The `Makefile`
+runs on your Mac with your rights, so read a change to it as you read one to `trusted/`; in
+the working copy (the one that `triage init --repo` names) it refuses to run, as a guard
+against a mistake.
+
+The parts have to fit each other, which is why they are built together. A window that is newer
+than the gateway asks it for things that it does not know: the changed text of a request for
+the coding agent, for one, is then refused with "unknown field `text`".
 
 ### 3. Add your mail accounts
 
@@ -354,9 +372,9 @@ cd ~/src/triage-trusted/trusted/wrapper
 ```
 
 `make-app.sh` builds the same program, puts it, with an icon, into an application bundle
-(another directory can be given as its argument), and runs its self-test. Run it again after
-each change to the trusted base that you have reviewed, together with `cargo install` and
-`triage build-gateway` from step 2: it does not rebuild the gateway. The application is a different file
+(another directory can be given as its argument), and runs its self-test. `make install`
+(step 2 above) runs it together with everything else that a change to the trusted base needs;
+by itself it does not rebuild the gateway. The application is a different file
 from the `email-triage` command, so the self-test is run for each of them, and the application
 asks again for access to the Keychain. Started this way it has no terminal: what it would print
 is in its windows. If the application does not start, the command still does, and says why.
@@ -371,10 +389,10 @@ What the self-test cannot see is a name lookup (DNS): it would not notice if the
 looked up the name of another machine without connecting to it.
 
 The first start asks for access to the Keychain entries that `triage` created, because it is a
-different program. The rest of setting things up (`triage init`, `triage secret`,
-`triage build-gateway`) and `triage coding-login` still happen on the command line. If the
-coding sandbox image has to be built, that happens
-during the first start without visible progress, and takes several minutes.
+different program. The rest of setting things up (`make install`, `triage init`,
+`triage secret`) and `triage coding-login` still happen on the command line. If the
+coding sandbox image is not there (`make install` builds it), it is built
+during the first start without visible progress, which takes several minutes.
 
 It is built on `wry` and `tao`, the web view and window libraries underneath Tauri, without the
 Tauri framework: that is about a third of the dependencies, and no bridge between pages and

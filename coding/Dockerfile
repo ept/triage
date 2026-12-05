@@ -2,8 +2,8 @@
 #
 # The container has internet access and the repository's working tree at /workspace. It has no
 # email data, no configuration, and no credentials other than the coding agent's own login.
-# The coding agent may change this file to add tools it needs; the image is rebuilt when the
-# coding sandbox image is removed and `triage up` is run again.
+# The coding agent may change this file to add tools it needs; the image is rebuilt by
+# `make install` in the reviewed copy (see README.md), once the user has the change there.
 #
 # Tools are installed outside of /home/coder, because that directory is a volume which keeps
 # the agent's login and caches across rebuilds.
