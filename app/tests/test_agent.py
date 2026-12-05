@@ -141,12 +141,16 @@ def test_search_then_read_then_answer(setup: Setup) -> None:
         Call("read_message", {"id": "m1"}),
         "You need to pay invoice 1042 by Friday, see [m1].",
     )
+    # One message here does not say that there is no older one: the mail server is asked.
+    looking = [e.data["text"] for e in events if e.kind == "progress"]
+    assert looking == ["Looking on the mail server: Sent", "Looking on the mail server: Archive"]
+    events = [e for e in events if e.kind != "progress"]
     assert kinds(events) == ["item", "item", "item", "delta", "delta", "item", "done"]
     search, read, answer = events[1].data, events[2].data, events[5].data
     assert search["role"] == "tool"
     assert search["tool"] == {
         "name": "search_mail",
-        "summary": "Searched for “invoice”: 1 message",
+        "summary": "Searched for “invoice”, also on the mail server: 1 message",
         "ok": True,
     }
     assert [c["handle"] for c in search["messages"]] == ["m1"]
@@ -496,7 +500,7 @@ def test_a_search_finds_what_the_user_sent_to_someone(setup: Setup) -> None:
     steps = [e.data["tool"]["summary"] for e in events if e.kind == "item" and e.data.get("tool")]
     assert steps == [
         "Searched for mail from “sam.okafor@example.org”, also on the mail server: nothing found",
-        "Searched for mail to “sam.okafor@example.org”: 1 message",
+        "Searched for mail to “sam.okafor@example.org”, also on the mail server: 1 message",
         "Searched for mail to “okafor”, in INBOX, unread, of the last 7 days: nothing found",
         "Searched for “zeppelin”, from “alex”, needing a reply: nothing found",
     ]

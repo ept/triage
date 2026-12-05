@@ -294,6 +294,7 @@ class Bench:
         self.before = self.inbox_uids()
 
         self.calls = 0
+        self.errors: list[str] = []
         #: The steps of the assistant that failed, as the chat shows them.
         self.failed: list[str] = []
         #: And the steps that worked.
@@ -410,6 +411,8 @@ class Bench:
         answer = ""
         for event in self.agent.reply(conversation, text, apply_policy=apply_policy):
             answer = _narrate(event, show) or answer
+            if event.kind == "error":
+                self.errors.append(str(event.data.get("message")))
             tool = event.data.get("tool") if event.kind == "item" else None
             if isinstance(tool, dict) and tool.get("ok") is False:
                 self.failed.append(str(tool.get("summary")))
@@ -1031,6 +1034,10 @@ def run(
             bench = Bench(Path(directory), url, api_key, scenario.mailbox, tell=show)
             try:
                 result.checks = scenario.run(bench, show)
+                if bench.errors:
+                    # The checks look at the mailbox afterwards, and can all hold for a
+                    # run that ended half-way: one did, with the user's model.
+                    result.error = f"the assistant stopped with an error: {bench.errors[0]}"
             except Exception as exc:
                 result.error = f"{type(exc).__name__}: {exc}"
             finally:

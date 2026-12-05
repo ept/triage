@@ -22,7 +22,15 @@ class Call:
     arguments: Mapping[str, Any] | str = field(default_factory=dict)
 
 
-Reply = str | Call | Sequence[Call] | Callable[[Mapping[str, Any]], "Reply"]
+@dataclass(frozen=True, slots=True)
+class Failure:
+    """An error that the model's server answers with, in place of a reply."""
+
+    message: str
+    status: int = 500
+
+
+Reply = str | Call | Failure | Sequence[Call] | Callable[[Mapping[str, Any]], "Reply"]
 
 
 def _events(reply: str | Sequence[Call]) -> list[dict[str, Any]]:
@@ -178,6 +186,8 @@ class ScriptedLlm:
             reply = self.replies.pop(0) if self.replies else self.default
             while callable(reply):
                 reply = reply(request)
+            if isinstance(reply, Failure):
+                return FakeResponse.json({"error": {"message": reply.message}}, reply.status)
             if isinstance(reply, Call):
                 reply = [reply]
             lines = [f"data: {json.dumps(event)}\n\n" for event in _events(reply)]

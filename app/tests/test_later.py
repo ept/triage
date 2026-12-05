@@ -300,6 +300,30 @@ def test_what_cannot_be_arranged_is_refused(
     assert setup.later.waiting() == []
 
 
+def test_a_missing_draft_is_not_an_invitation_to_write_one(setup: Setup) -> None:
+    # "Flag it once I have replied": the user's model waited for a draft to be sent, was
+    # told "Write the draft first (draft_reply), then arrange ...", and wrote the sender a
+    # reply that nobody had asked for. The refusal now says what the user's own reply is
+    # waited for with.
+    setup.say(
+        "Flag the lunch message once I have replied to it.",
+        Call("search_mail", {"query": "lunch"}),
+        Call(
+            "do_later", {"id": "m1", "when": "draft_sent_or_deleted", "days": 0, "action": "flag"}
+        ),
+        Call("do_later", {"id": "m1", "when": "replied", "days": 0, "action": "flag"}),
+        "It will be flagged once you have replied.",
+    )
+    refusal, arranged = [
+        m["content"] for m in setup.scripted.last_messages() if m["role"] == "tool"
+    ][-2:]
+    assert "If the user's own reply is meant, whenever they write it, use when: replied" in refusal
+    assert "only if the user or a rule of the policy asks for one" in refusal
+    assert "Write the draft first" not in refusal
+    assert arranged.startswith("Arranged for [m1]")
+    assert not setup.fake.folder("work", "Drafts").messages
+
+
 def test_a_reply_cannot_be_waited_for_without_an_identifier(setup: Setup) -> None:
     message = setup.store.get_message(key_of(setup, "identifier"))
     assert message is not None

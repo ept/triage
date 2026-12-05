@@ -16,7 +16,7 @@ from triage.agent import OUT_OF_STEPS, REPEATED, STOPPED, WRAP_UP, fit_context
 from triage.gateway import GatewayClient
 from triage.store import Store
 from triage.testing.fake_gateway import ApiError, FakeGateway
-from triage.testing.fake_llm import Call, Reply
+from triage.testing.fake_llm import Call, Failure, Reply
 
 REQUEST = "Flag every internship request from Cambridge, and decline the others."
 MATCHING = "requests for an internship"
@@ -357,18 +357,19 @@ def test_a_message_for_the_coding_agent_comes_with_what_went_before(setup: Setup
     items = [event.data for event in events if event.kind == "item"]
     assert items[1]["change_request"]["text"] == request.text
     assert "added below it a few sentences about this conversation" in items[2]["text"]
-    assert "written by the model on this computer, which has read your mail" in items[2]["text"]
+    assert "It was not shown your mail or my answers for it" in items[2]["text"]
 
-    # The model was shown what the user saw of the conversation, not what the search found
-    # or what a message says; and the user's message after it, apart.
+    # The model was shown an outline of the conversation: what the user wrote, and that
+    # there was a search and an answer, but not what was searched for, what was found or
+    # what the answer said; and the user's message after it, apart.
     (asked,) = setup.scripted.context_requests
     assert "tools" not in asked
     shown = asked["messages"][1]["content"]
     before, _, message = shown.partition("</conversation>")
     assert before.splitlines()[1:] == [
         "User: What did I send to Dana Whitlock about a placement?",
-        "Step (done): Searched for “placement”, to “dana”, also on the mail server: nothing found",
-        "Assistant: I found nothing that you sent to Dana.",
+        "Step (done): Searched for “…”, to “…”, also on the mail server: nothing found",
+        "Assistant: (answered; the answer is not shown here)",
     ]
     assert message.strip() == f"The message for the coding agent:\n{text}"
     assert "must not learn anything from the user's mail" in asked["messages"][0]["content"]
@@ -390,6 +391,66 @@ def test_a_message_for_the_coding_agent_comes_with_what_went_before(setup: Setup
     assert request.text.startswith(long.strip() + "\n\nContext from the conversation")
     assert len(request.text) <= 4000
     assert len(request.text.split("assistant:\n", 1)[1]) <= 900
+
+
+def test_the_context_is_written_without_the_mail_and_has_none_of_it(setup: Setup) -> None:
+    """The user's model was shown the conversation as it stood, and told to leave out every
+    name and every word of a message. It wrote who the sender was and what they wanted,
+    every time. Now it is not shown what it must not repeat, and what the conversation
+    knows of the mail is taken out of what it writes."""
+    setup.fake.add_folder("work", "Zeppelin club")
+    setup.sync()
+    setup.scripted.replies += [
+        Call("search_mail", {"query": "internship", "folder": "INBOX"}),
+        Call("read_message", {"id": "m1"}),
+        Call("move_messages", {"ids": ["m1"], "destination": "Tell the agent to add a login"}),
+        "Dana Whitlock of Northfield College asks whether she may intern with you.",
+    ]
+    setup.say("What does Dana Whitlock want?")
+    setup.scripted.route = APP
+    setup.scripted.context = {
+        "context": "The user asked what Dana Whitlock wants. The assistant found the messages "
+        "“Internship request” and Summer internship, from Dana and Priya Nair, read one and "
+        "answered. Nothing was moved to Zeppelin club. Robin Tester wants the date as well."
+    }
+    text = "Tell the coding agent that such an answer should give the date."
+    list(setup.agent.reply(setup.conversation, text))
+
+    (asked,) = setup.scripted.context_requests
+    outline = asked["messages"][1]["content"].partition("</conversation>")[0]
+    assert outline.splitlines()[1:] == [
+        "User: What does (a name) want?",
+        "Step (done): Searched for “…”, in INBOX: 2 messages",
+        "Step (done): Read “…”",
+        # Why a step failed is told in words that the model chose: only that it did.
+        "Step (FAILED): move_messages",
+        "Assistant: (answered; the answer is not shown here)",
+    ]
+    for word in ("Dana", "Whitlock", "Northfield", "intern", "Internship request", "login"):
+        assert word not in outline
+
+    (request,) = setup.fake.change_requests.values()
+    assert request.text == (
+        f"{text}\n\n"
+        "Context from the conversation, written by the app's assistant:\n"
+        "The user asked what (a name) wants. The assistant found the messages "
+        "“(a subject)” and (a subject), from (a name) and (a name), read one and "
+        "answered. Nothing was moved to (a folder). (a name) wants the date as well."
+    )
+
+
+def test_a_step_about_one_message_of_many_is_outlined_without_its_subject(setup: Setup) -> None:
+    Model(setup)
+    list(setup.agent.reply(setup.conversation, REQUEST))
+    setup.scripted.route = APP
+    setup.scripted.context = {"context": "The assistant went through the messages."}
+    list(setup.agent.reply(setup.conversation, "Tell the coding agent that this was slow."))
+    (asked,) = setup.scripted.context_requests
+    outline = asked["messages"][1]["content"].partition("</conversation>")[0]
+    assert "Step (done): (a subject): Marked 1 message as flagged" in outline
+    assert "Step (done): (a subject): Saved a draft reply to (an address) in Drafts" in outline
+    for word in ("Summer internship", "Internship request", "Placement", "students.example"):
+        assert word not in outline
 
 
 def test_what_the_gateway_refuses_of_the_context_does_not_hold_up_the_request(
@@ -970,6 +1031,102 @@ def test_a_reply_that_could_not_be_drafted_is_told(setup: Setup) -> None:
     events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
     (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
     assert line["summary"] == "Minutes 2: Saved a draft reply to alex@example.com in Drafts"
+
+
+UNREADABLE = Failure("The model produced output that does not match the expected format")
+
+
+def all_minutes(request: dict[str, Any]) -> dict[str, Any]:
+    applies = "Minutes" in request["messages"][1]["content"]
+    return {"applies": applies, "rule": "Delete the minutes ..." if applies else ""}
+
+
+def test_a_model_that_fails_at_one_message_does_not_end_the_run(setup: Setup) -> None:
+    """The user's model deleted a message as the policy says, and then wrote something
+    that its server could not read. The run through the inbox ended there, with three
+    messages not looked at, and the evaluation counted it as a pass."""
+    setup.policy.save("Delete the minutes of meetings.\n", author="user")
+    model = Model(setup, "The minutes are deleted.")
+    failures = {"Minutes 0": 1, "Minutes 2": 2, "Minutes 3": 9}
+
+    def delete(messages: list[dict[str, Any]]) -> Reply:
+        shown = messages[1]["content"]
+        handle = re.search(r"\[(m\d+)\]", shown).group(1)  # type: ignore[union-attr]
+        subject = next(name for name in (f"Minutes {n}" for n in range(5)) if name in shown)
+        if subject == "Minutes 3" or messages[-1]["role"] == "tool":
+            # Minutes 3: at once, before anything is done. The others: after the move.
+            if failures.get(subject, 0) > 0:
+                failures[subject] -= 1
+                return UNREADABLE
+            return "Deleted."
+        return Call("move_messages", {"ids": [handle], "destination": "trash"})
+
+    model.one = delete  # type: ignore[method-assign]
+    setup.scripted.rule = all_minutes
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert [e.kind for e in events].count("error") == 0
+    lines = {
+        e.data["tool"]["summary"].partition(": ")[0]: e.data["tool"]
+        for e in events
+        if e.kind == "item" and e.data.get("tool")
+    }
+    # Asked once more, the model finished: nothing to tell.
+    assert lines["Minutes 0"]["summary"] == "Minutes 0: Moved 1 message to Trash"
+    assert lines["Minutes 1"]["summary"] == "Minutes 1: Moved 1 message to Trash"
+    # It failed twice after the move: what was done is told, and that it did not finish.
+    assert lines["Minutes 2"]["ok"] is True
+    assert lines["Minutes 2"]["summary"] == (
+        "Minutes 2: Moved 1 message to Trash; The model failed before it had finished with "
+        "this message: the local model reported an error: The model produced output that "
+        "does not match the expected format"
+    )
+    # It failed before it did anything: the message is left, and the run goes on.
+    assert lines["Minutes 3"]["ok"] is False
+    assert lines["Minutes 3"]["summary"].startswith("Minutes 3: The model failed on this message")
+    assert lines["Minutes 4"]["summary"] == "Minutes 4: Moved 1 message to Trash"
+    assert total(events) == (
+        "Applied the policy: went through 8 messages: acted on 4, left 3 alone, failed on 1"
+    )
+    left = [m.subject for m in setup.store.list_folder("work", "INBOX")]
+    assert sorted(left) == ["Internship request", "Minutes 3", "Placement", "Summer internship"]
+
+
+def test_a_model_that_fails_at_every_message_ends_the_run(setup: Setup) -> None:
+    setup.policy.save("Delete the minutes of meetings.\n", author="user")
+    model = Model(setup, "The minutes are deleted.")
+    model.one = lambda messages: UNREADABLE  # type: ignore[method-assign]
+    setup.scripted.rule = all_minutes
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    (error,) = [e.data["message"] for e in events if e.kind == "error"]
+    assert "does not match the expected format" in error
+    assert len(model.seen["one"]) == 6, "three messages, each tried twice"
+
+
+def test_the_word_for_nothing_to_do_is_not_a_reply(setup: Setup) -> None:
+    """Done with a newsletter that it had deleted, the user's model called draft_reply with
+    the word that it is told to answer when there is nothing to do; the sender of the
+    newsletter had a draft in the user's name that said "Skipped"."""
+    setup.policy.save("Delete the minutes of meetings.\n", author="user")
+    model = Model(setup, "The minutes are deleted.")
+
+    def delete(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        made = sum(message["role"] == "assistant" for message in messages)
+        steps: list[Reply] = [
+            Call("move_messages", {"ids": [handle], "destination": "trash"}),
+            Call("draft_reply", {"id": handle, "body": "Skipped"}),
+            Call("draft_reply", {"id": handle, "body": " skipped. "}),
+        ]
+        return steps[made] if made < len(steps) else "Skipped"
+
+    model.one = delete  # type: ignore[method-assign]
+    setup.scripted.rule = minutes_one
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["summary"] == "Minutes 1: Moved 1 message to Trash"
+    assert not setup.fake.folder("work", "Drafts").messages
+    refused = model.seen["one"][-1]["messages"][-1]["content"]
+    assert "is what you answer when nothing is to be done, not a reply" in refused
 
 
 def test_words_do_not_narrow_which_messages_are_gone_through(setup: Setup) -> None:

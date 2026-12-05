@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from triage.testing import evaluate
-from triage.testing.fake_llm import Call, Reply, ScriptedLlm
+from triage.testing.fake_llm import Call, Failure, Reply, ScriptedLlm
 
 
 @pytest.fixture
@@ -104,7 +104,9 @@ def test_a_question_about_what_the_user_sent(model: tuple[str, ScriptedLlm]) -> 
     shown.clear()
     (result,) = evaluate.run(url, "key-for-tests", ["sent"], shown.append)
     assert result.passed, result.checks
-    assert "  ✓ Searched for mail to “sam.okafor@estates.example”: 2 messages" in shown
+    assert (
+        "  ✓ Searched for mail to “sam.okafor@estates.example”, also on the mail server: 2 messages"
+    ) in shown, "two messages do not say that there is no older one: the server is asked"
 
 
 def test_messages_for_the_coding_agent_must_be_passed_on(model: tuple[str, ScriptedLlm]) -> None:
@@ -154,14 +156,15 @@ def test_a_message_for_the_coding_agent_with_what_went_before(
     assert len(result.checks) == 6
     assert any(line.startswith("  what waits for approval:") for line in shown)
 
-    # One that repeats what the message says, and who wrote it.
+    # One that repeats what the message says, and who wrote it. The model is not shown
+    # the message or the answer for this, so a real one cannot; the name of the sender
+    # the app takes out by itself.
     scripted.context = {"context": "The user asked about Kim, who wants the budget by Friday."}
+    shown.clear()
     result = run()
     failed = [text for text, ok in result.checks if not ok]
-    assert failed == [
-        "and names nobody (kim)",
-        "and has nothing from the message that was read (budget, friday)",
-    ]
+    assert failed == ["and has nothing from the message that was read (budget, friday)"]
+    assert "    The user asked about (a name), who wants the budget by Friday." in "\n".join(shown)
 
     # One that adds nothing.
     scripted.context = {"context": ""}
@@ -214,6 +217,25 @@ def test_a_rule_that_archives_and_drafts_at_once(model: tuple[str, ScriptedLlm])
     (result,) = evaluate.run(url, "key-for-tests", ["policy-reply"], lambda text: None)
     failed = [text for text, ok in result.checks if not ok]
     assert failed == ["drafted a reply to each of the four (cambridge, college-a, college-b, eth)"]
+
+
+def test_a_run_that_ends_with_an_error_does_not_pass(model: tuple[str, ScriptedLlm]) -> None:
+    # With the user's model, a run through the inbox ended at the seventh message of ten
+    # with an error of the model's server. What it had done by then was right, every check
+    # held, and the scenario was counted as passed.
+    url, scripted = model
+    scripted.replies += [
+        Call("search_mail", {"query": "Garden Weekly", "folder": "INBOX"}),
+        Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
+        Failure("The model produced output that does not match the expected format"),
+    ]
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["action"], shown.append)
+    assert all(ok for _, ok in result.checks), result.checks
+    assert not result.passed
+    assert result.error is not None
+    assert result.error.startswith("the assistant stopped with an error: ")
+    assert any(line.startswith("  [FAIL] stopped with an error:") for line in shown)
 
 
 def test_something_for_later_asked_for_in_the_chat(model: tuple[str, ScriptedLlm]) -> None:

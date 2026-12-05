@@ -121,32 +121,50 @@ def test_a_search_that_finds_nothing_here_looks_on_the_mail_server(setup: Setup)
     }
 
 
-def test_what_is_found_here_is_enough_unless_older_mail_is_asked_for(setup: Setup) -> None:
+def test_what_is_found_here_does_not_keep_older_mail_from_being_looked_for(setup: Setup) -> None:
+    # One recent message to an address (a single draft, the user said) was enough for the
+    # assistant to stop there, and a year of sent mail was not found; and their model did
+    # not set "older" for such a question. Now the server is asked whenever what was found
+    # here could be taken for everything.
     events = setup.say(
-        "What have I sent to Sam?",
-        Call("search_mail", {"to": "okafor"}),
-        Call("search_mail", {"to": "okafor", "older": True}),
-        "Three messages.",
+        "What have I sent to Sam?", Call("search_mail", {"to": "okafor"}), "Four messages."
     )
-    first, second = results(setup)
-    assert first.startswith("1 message found:")
-    # The model is told that this is not everything, and how to get the rest.
-    assert first.endswith(
-        f"Outside the inbox, only mail since {CUTOFF} was searched. For older mail, search "
-        "again with older set to true."
-    )
-    assert second.startswith("4 messages found:"), "to or cc, in every folder"
-    assert "3 older messages came from there" in second
-    assert steps(events) == [
-        "Searched for mail to “okafor”: 1 message",
-        "Searched for mail to “okafor”, also on the mail server: 4 messages",
-    ]
-    # The model is offered the option, and told what the local copy holds.
+    (result,) = results(setup)
+    assert result.startswith("4 messages found:"), "to or cc, in every folder"
+    assert "3 older messages came from there" in result
+    assert steps(events) == ["Searched for mail to “okafor”, also on the mail server: 4 messages"]
+    # The model is told what the local copy holds, and that the server is asked as well.
     request = setup.scripted.requests[0]
     (tool,) = [t for t in request["tools"] if t["function"]["name"] == "search_mail"]
     assert "older" in tool["function"]["parameters"]["properties"]
     assert "of the other folders the mail of the last few months" in tool["function"]["description"]
+    assert "also looks on the mail server for older mail" in tool["function"]["description"]
     assert "search with older set to true" in request["messages"][0]["content"]
+
+
+def test_more_here_than_a_search_returns_is_not_added_to_from_the_server(setup: Setup) -> None:
+    # The newest come first, so older mail would not be among what is shown; and looking
+    # for it takes time. The result says that there is more, and how to get older mail.
+    setup.deliver("Sent", sender=USER, to=[SAM], subject="Catering", text="45 people.\n")
+    setup.sync()
+    events = setup.say(
+        "What did I last send to Sam?",
+        Call("search_mail", {"to": "okafor", "limit": 1}),
+        Call("search_mail", {"to": "okafor", "limit": 1, "older": True}),
+        "The catering numbers.",
+    )
+    first, second = results(setup)
+    assert first.startswith("1 message found:")
+    assert "More messages match than are shown here. These are the newest." in first
+    assert first.endswith(
+        f"Outside the inbox, only mail since {CUTOFF} was searched. For older mail, search "
+        "again with older set to true."
+    )
+    assert "older messages came from there" in second
+    assert steps(events) == [
+        "Searched for mail to “okafor”: 1 message (there are more)",
+        "Searched for mail to “okafor”, also on the mail server: 1 message (there are more)",
+    ]
 
 
 def test_the_sync_leaves_what_a_search_brought_in(setup: Setup) -> None:
@@ -230,12 +248,15 @@ def test_a_folder_is_known_by_the_name_that_the_list_of_folders_gives_it(setup: 
     )
     listed, *found, unknown = results(setup)
     assert "work: Sent (sent)" in listed
-    assert all(result.startswith("1 message found:") for result in found)
+    # The one of last week, and the two of long ago that the mail server has in that folder.
+    assert all(result.startswith("3 messages found:") for result in found)
     assert unknown == (
         "Error: there is no folder called work: Sent Items. The folders are: Archive, Drafts, "
         "INBOX, Junk, Sent, Trash"
     )
-    assert steps(events)[1] == "Searched for mail to “okafor”, in Sent: 1 message"
+    assert steps(events)[1] == (
+        "Searched for mail to “okafor”, in Sent, also on the mail server: 3 messages"
+    )
 
 
 def test_a_message_can_be_moved_to_a_folder_named_with_its_account(setup: Setup) -> None:

@@ -180,6 +180,9 @@ def test_chat_streams_events_and_stores_the_conversation(setup: Setup) -> None:
     conversation = setup.http.post("/api/conversations").json()["id"]
     setup.scripted.replies += [Call("search_mail", {"query": "invoice"}), "See [m1]."]
     events = setup.chat(conversation, "What should I pay?")
+    # One message found here: the mail server is asked for older ones, and says where.
+    assert [kind for kind, _ in events].count("progress") >= 1
+    events = [(kind, data) for kind, data in events if kind != "progress"]
     assert [kind for kind, _ in events] == ["item", "item", "delta", "delta", "item", "done"]
     assert events[1][1]["tool"]["name"] == "search_mail"
     card = events[1][1]["messages"][0]

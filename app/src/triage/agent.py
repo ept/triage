@@ -40,7 +40,7 @@ import contextlib
 import json
 import re
 import threading
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -88,6 +88,9 @@ BATCH_CANDIDATES = 300
 BATCH_SCREEN_SIZE = 20
 BATCH_SCREEN_MIN = 5
 BATCH_STEPS = 4
+#: After the model has failed on this many messages one after the other, going through
+#: messages stops with the error.
+MODEL_FAILURES_IN_A_ROW = 3
 #: How much of what was done to single messages the model is told afterwards, in characters.
 #: The conversation shows the user every one of them.
 BATCH_REPORT_CHARS = 5000
@@ -180,8 +183,9 @@ TOOLS: list[dict[str, Any]] = [
         "search_mail",
         "Search the user's mail. Returns a list of messages with their ids, the newest first. "
         "What is searched is the copy on this computer: the whole inbox, and of the other "
-        "folders the mail of the last few months. Older mail is looked for on the mail server "
-        "when the search finds nothing here, or when older is set.",
+        "folders the mail of the last few months. A search for words, a sender or a recipient "
+        "also looks on the mail server for older mail, unless it finds more here than it may "
+        "return.",
         {
             "query": {
                 "type": "string",
@@ -206,9 +210,9 @@ TOOLS: list[dict[str, Any]] = [
             "days": {"type": "integer", "description": "Only messages from the last N days"},
             "older": {
                 "type": "boolean",
-                "description": "true to look on the mail server as well, for mail from before "
-                "the last few months: when the user asks about something long ago, or for "
-                "everything of a kind. Takes longer.",
+                "description": "true to look on the mail server for mail from before the last "
+                "few months in any case: when the user asks about something long ago, or for "
+                "everything of a kind.",
             },
             "unread_only": {"type": "boolean"},
             "flagged_only": {"type": "boolean"},
@@ -437,8 +441,9 @@ propose_policy_change with the complete new policy text.
 sent or deleted the draft, they have replied, some days have passed), find the message first, \
 then call do_later with its id. Do not do it now.
 - This computer holds the whole inbox, and of the other folders the mail of the last few \
-months. A search says so when it also looked on the mail server for older mail. If the user \
-asks about something that may be older, search with older set to true.
+months. A search for words, a sender or a recipient also looks on the mail server for older \
+mail, and says so when it has. If the user asks about something that may be older, search \
+with older set to true.
 - Be brief and concrete. If a search finds nothing, say so.
 
 Accounts: {accounts}
@@ -772,22 +777,32 @@ ROUTE_SCHEMA: dict[str, Any] = {
 #: nothing to it. What the model writes here is added below the user's own words, marked as
 #: the model's; the user reads all of it, and can change it, in the window that asks for
 #: their approval, before anything leaves this computer.
+#:
+#: The model is not shown what the assistant answered, nor what a step found (see
+#: ``_Context._request_context``). It was at first, and told to leave out every name and
+#: every word of a message: the user's model wrote "Kim wants the budget figures and needs
+#: them by Friday" all the same, four times out of four.
 REQUEST_CONTEXT_PROMPT = """\
 The user of an email app has written a message for the coding agent, which develops the app. \
 The coding agent will be shown that message and nothing else: it has not seen the \
-conversation between the user and the app's assistant that came before. Below are that \
-conversation, as the user saw it, and then the message.
+conversation between the user and the app's assistant that came before. Below are an outline \
+of that conversation, and then the message. The outline has what the user wrote, one line \
+for each step that the assistant took, and a line wherever the assistant answered. The \
+answers themselves are left out, and so are the words that a step searched for and the \
+subject of what it read ("…" stands for them), because they may repeat the user's mail; \
+names, subjects and addresses are replaced by words in brackets.
 
 Write down what the coding agent needs to know from the conversation to understand the \
-message: what the user was trying to do, what the assistant did about it (which steps, and \
-what came of them), and what went wrong or what the user missed.
+message: what the user was trying to do, and what the assistant did about it (which steps, \
+in which order, and whether they found anything or failed).
 
 Rules:
 - At most five sentences, as plain text. Describe what happened. Do not ask for anything, do \
 not suggest how to change the app, and do not repeat the user's message.
 - The coding agent is outside this computer and must not learn anything from the user's mail. \
-Leave out every name, every email address, every subject, every date and every word of a \
-message. Say "a message", "the sender", "an address", "a folder" instead.
+Leave out every name, every email address, every subject and every date. Say "a message", \
+"the sender", "an address", "a folder" instead.
+- Do not guess what an answer said: say only that the assistant answered.
 - If the message can be understood without the conversation, the context is "".
 
 Answer in JSON: {"context": "..."}"""
@@ -808,6 +823,76 @@ MAX_REQUEST_CHARS = 4000
 
 _ADDRESS = re.compile(r"[^\s<>()\[\],;:\"']+@[^\s<>()\[\],;:\"']+")
 _LINK = re.compile(r"\b(?:https?|ftp)://\S+", re.IGNORECASE)
+#: In the line of a step: what was searched for, the subject of what was read, a file's name.
+_QUOTED = re.compile(r"“[^”\n]*”")
+_NAME_PART = re.compile(r"[^\W\d_]{2,}")
+#: Parts of senders' names that are ordinary words too, and are left standing where a name
+#: is taken out of a text ("The Garden Team" must not cost every "The" in it).
+_NOT_NAMES = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "of",
+        "on",
+        "the",
+        "to",
+        "via",
+        "with",
+        "account",
+        "accounts",
+        "agent",
+        "app",
+        "assistant",
+        "billing",
+        "coding",
+        "customer",
+        "daily",
+        "department",
+        "do",
+        "draft",
+        "drafts",
+        "email",
+        "folder",
+        "group",
+        "info",
+        "inbox",
+        "mail",
+        "message",
+        "messages",
+        "news",
+        "newsletter",
+        "no",
+        "noreply",
+        "not",
+        "notification",
+        "notifications",
+        "office",
+        "policy",
+        "reply",
+        "service",
+        "services",
+        "support",
+        "team",
+        "user",
+        "weekly",
+    }
+)
+
+
+def _without(text: str, phrases: Iterable[str], instead: str) -> str:
+    """A text with every one of these phrases, where it stands as words of its own, replaced."""
+    wanted = sorted({p for p in phrases if p}, key=len, reverse=True)
+    if not wanted:
+        return text
+    pattern = "|".join(re.escape(p) for p in wanted)
+    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", instead, text)
+
 
 WRAP_UP = (
     "(You have used all the steps that are available for this request, and cannot use any more "
@@ -892,6 +977,24 @@ def _searched_for(
     if not parts:
         return "recent mail"
     return ", ".join(parts) if query.strip() else "mail " + ", ".join(parts)
+
+
+#: What the model is told to answer when there is nothing to do for a message; as the text
+#: of a reply it is refused.
+NOT_A_REPLY = frozenset({"skipped", "no rule applies"})
+
+
+def _not_a_reply(body: object) -> bool:
+    return isinstance(body, str) and body.strip().rstrip(".!").strip().lower() in NOT_A_REPLY
+
+
+def _meant_no_reply(call: ToolCall) -> bool:
+    """Whether a call to draft something was the model's way of saying that it had finished."""
+    try:
+        arguments = json.loads(call.arguments or "{}")
+    except ValueError:
+        return False
+    return isinstance(arguments, dict) and _not_a_reply(arguments.get("body"))
 
 
 def _says_no_rule(text: str) -> bool:
@@ -1659,8 +1762,14 @@ class _Context:
         found = here()
         # The local copy has all of the inbox, and of the other folders what arrived since
         # this day. A question about something older found nothing, though the user's mail
-        # program had it. So the mail server is asked too: when nothing is found here, or
-        # when the model says that older mail is meant.
+        # program had it. So the mail server is asked too. At first only when nothing was
+        # found here, or when the model said that older mail was meant: but then one draft
+        # on this computer kept a year of sent mail from being looked for, and the user's
+        # model did not set "older" for "what have I sent to ...". Now the server is asked
+        # whenever what was found here could be taken for all there is. It is not when
+        # more was found than the search may return: older mail would hardly be among
+        # what is shown, and the result says that there is more, and that older mail was
+        # not looked for.
         cutoff = months_before(self.agent._clock().date(), self.agent.months)
         asked_for = arguments.get("older") is True
         since = options["since"]
@@ -1673,7 +1782,7 @@ class _Context:
         )
         looked: older.Looked | None = None
         note = ""
-        if possible and (asked_for or not found):
+        if possible and (asked_for or len(found) <= limit):
             try:
                 server_query = older.server_query(
                     query,
@@ -2085,6 +2194,15 @@ class _Context:
         body = arguments.get("body")
         if not isinstance(body, str) or not body.strip():
             raise ToolError("the reply needs a text")
+        if _not_a_reply(body):
+            # The user's model, done with a newsletter that it had deleted as the policy
+            # says, called this with the word that it is told to answer when there is
+            # nothing to do; and the newsletter's sender had a draft that said "Skipped".
+            raise ToolError(
+                f"“{_one_line(body, 20)}” is what you answer when nothing is to be done, not "
+                "a reply to anybody: no draft was written. If nothing more is to be done, "
+                "answer in one sentence and use no tool"
+            )
         own = {a.address.lower() for a in self.accounts}
         recipients = list(message.reply_to or message.from_)
         to = [Recipient(a.address, a.name or None) for a in recipients if a.address]
@@ -2188,9 +2306,15 @@ class _Context:
             drafts = self.store.referring(key.account, message.message_id or "", "drafts")
             draft_seen = bool(drafts)
             if not draft_seen and not self.agent.drafted_just_now(key):
+                # It said "Write the draft first (draft_reply), then arrange ...". Asked to
+                # flag a newsletter once the user had replied to it, the user's model gave
+                # this event, was told that, and wrote the newsletter a reply of its own.
                 raise ToolError(
-                    "there is no draft reply to this message. Write the draft first "
-                    "(draft_reply), then arrange what is to happen once it is sent or deleted"
+                    "there is no draft reply to this message, so there is none whose sending "
+                    "or deleting could be waited for. If the user's own reply is meant, "
+                    "whenever they write it, use when: replied. Draft a reply (draft_reply) "
+                    "only if the user or a rule of the policy asks for one to be drafted; if "
+                    "so, draft it first and arrange this after it"
                 )
         try:
             arrangement, new = self.agent.later.add(
@@ -2308,6 +2432,7 @@ class _Context:
         unlisted = 0
         acted = skipped = failed = 0
         stopped = False
+        model_failures = 0
         for index, message in enumerate(selected, start=1):
             if self.agent.stopping:
                 stopped = True
@@ -2323,6 +2448,17 @@ class _Context:
                 )
             except ToolError as exc:
                 done, problems, said = [], [str(exc)], ""
+            except LlmUnavailableError:
+                raise
+            except LlmError as exc:
+                # One message that the model cannot deal with does not end the run; a
+                # model that fails at every message does.
+                model_failures += 1
+                if model_failures >= MODEL_FAILURES_IN_A_ROW:
+                    raise
+                done, problems, said = [], [f"The model failed on this message: {exc}"], ""
+            else:
+                model_failures = 0
             if not done and not problems:
                 skipped += 1
                 continue
@@ -2493,16 +2629,40 @@ class _Context:
         problems: list[str] = []
         said = ""
         arranged_itself = False
-        undrafted = ""
+        undrafted = unfinished = ""
+
+        def ask() -> ChatResult:
+            options: dict[str, Any] = {
+                "tools": mode.tools,
+                "max_tokens": ANSWER_TOKENS,
+                "thinking": BATCH_THINKING_TOKENS,
+            }
+            try:
+                return agent.llm.chat(messages, **options)
+            except LlmUnavailableError:
+                raise
+            except LlmError:
+                # Once more: what the model writes is not the same every time, and its
+                # server refuses what it cannot make out as an answer or a call.
+                return agent.llm.chat(messages, **options)
+
         for _ in range(BATCH_STEPS):
             if agent.stopping:
                 break
-            result = agent.llm.chat(
-                messages,
-                tools=mode.tools,
-                max_tokens=ANSWER_TOKENS,
-                thinking=BATCH_THINKING_TOKENS,
-            )
+            try:
+                result = ask()
+            except LlmUnavailableError:
+                raise
+            except LlmError as exc:
+                if not done:
+                    raise
+                # The user's model, having deleted a message as the policy says, wrote
+                # something that its server could not read, and the whole run through the
+                # inbox ended there, three messages short. What was done stays done and is
+                # told; that the model did not get to say that it had finished is told too,
+                # since it may have had more to do (a reply to draft, say).
+                unfinished = f"The model failed before it had finished with this message: {exc}"
+                break
             if not result.tool_calls:
                 said = "" if _says_no_rule(result.text) else result.text
                 break
@@ -2530,7 +2690,7 @@ class _Context:
                 arranged_itself = arranged_itself or (outcome.ok and call.name == "do_later")
                 if not outcome.ok:
                     problems.append(outcome.summary)
-                    if call.name in DRAFTING_TOOL_NAMES:
+                    if call.name in DRAFTING_TOOL_NAMES and not _meant_no_reply(call):
                         undrafted = outcome.summary
                 elif outcome.changed_mail or outcome.arranged:
                     # A call that changed nothing (flagging what is flagged) does not count.
@@ -2538,7 +2698,7 @@ class _Context:
                     if call.name in DRAFTING_TOOL_NAMES:
                         undrafted = ""
         unarranged: list[str] = []
-        if by_policy and not arranged_itself and not agent.stopping:
+        if by_policy and not arranged_itself and not agent.stopping and not unfinished:
             acting = _Context(
                 agent, self.conversation_id, "", self.accounts, only=message.key, origin=mode.origin
             )
@@ -2551,6 +2711,8 @@ class _Context:
         left_out = [f"No reply was drafted, although one was to be: {undrafted}"]
         if not undrafted or not done:
             left_out = []
+        if unfinished:
+            left_out.append(unfinished)
         return done, ([] if done else problems) + left_out + unarranged, said
 
     def _arrange_later(self, about: str, done: Sequence[str]) -> tuple[list[Outcome], list[str]]:
@@ -2682,30 +2844,84 @@ class _Context:
         self.chats.record_change_request(request.id, kind, text, request.state)
         return {"id": request.id, "kind": kind, "state": request.state, "text": text}
 
+    def _mail_hidden(self, items: Sequence[Item]) -> Callable[[str], str]:
+        """What takes out of a text the things of the user's mail that this conversation knows.
+
+        Those are the senders and subjects of the messages that it has shown, the names of
+        the user's own folders, and anything that looks like an address or a link. It is
+        a net, not a wall: a name that only the text of a message has is not known here.
+        """
+        subjects: set[str] = set()
+        names: set[str] = set()
+        for item in items:
+            for card in item.messages:
+                subject = card.get("subject")
+                if isinstance(subject, str) and len(subject.strip()) >= 4:
+                    # Also as the line of a step gives it, cut short.
+                    subjects.update((subject.strip(), _one_line(subject, 60)))
+                senders = card.get("from")
+                for sender in senders if isinstance(senders, list) else ():
+                    name = sender.get("name") if isinstance(sender, Mapping) else None
+                    if isinstance(name, str):
+                        names.add(" ".join(name.split()))
+        names.update(a.display_name for a in self.accounts if a.display_name)
+        names = {name for name in names if name.lower() not in _NOT_NAMES}
+        parts = {
+            part
+            for name in names
+            for part in _NAME_PART.findall(name)
+            if part.lower() not in _NOT_NAMES
+        }
+        folders = {f.name for f in self.store.folders() if f.role is None and len(f.name) >= 3}
+
+        def hidden(text: str) -> str:
+            text = _without(text, subjects, "(a subject)")
+            text = _LINK.sub("(a link)", _ADDRESS.sub("(an address)", text))
+            text = _without(_without(text, names, "(a name)"), parts, "(a name)")
+            text = re.sub(r"\(a name\)(?:[ ,]+\(a name\))+", "(a name)", text)
+            return _without(text, folders, "(a folder)")
+
+        return hidden
+
     def _request_context(self) -> str:
         """What the coding agent needs to know of this conversation to understand the request.
 
         The user's message is passed on in their own words, and those come first. What came
         before it in the conversation, the coding agent has not seen, so the model is asked
-        to say it in a few sentences, without anything from the mail. It is shown what the
-        user saw of the conversation: what was said, and one line for each step, but not
-        what the steps found. Nothing here can be relied on to keep mail out of the
-        request (the model has read mail, and may have been told what to write by it):
-        that is what the user's approval of the exact text, outside the app, is for.
-        Addresses and links are taken out all the same. "" if there is nothing to add.
+        to say it in a few sentences. For that it is shown an outline: what the user wrote,
+        and one line for each step, without what the step looked for or found, and
+        without the reason if it failed. It is not
+        shown what the assistant answered, which is made of the user's mail and may have
+        been written at a stranger's bidding; so neither can find its way into the
+        request through here. What the conversation knows of the mail (senders, subjects,
+        folders, addresses) is taken out of what goes in and of what comes out. The user's
+        own earlier words do go in, and may be repeated: that, and whatever else this
+        misses, is what the user's approval of the exact text, outside the app, is for.
+        "" if there is nothing to add.
         """
+        items = self.chats.items(self.conversation_id)
+        hidden = self._mail_hidden(items)
         lines: list[str] = []
         before = 0
-        for item in self.chats.items(self.conversation_id):
+        for item in items:
             if item.role == "user" and item.text:
                 # The last thing that the user said is the message itself.
                 before = len(lines)
-                lines.append(f"User: {item.text}")
+                lines.append(f"User: {hidden(item.text)}")
             elif item.role == "assistant" and item.text and not (item.llm or {}).get("interim"):
-                lines.append(f"Assistant: {item.text}")
+                lines.append("Assistant: (answered; the answer is not shown here)")
+            elif item.role == "tool" and item.tool and not item.tool.get("ok"):
+                # Only which step it was: why it failed is said in words of the model's
+                # choosing (the folder that it asked for, say), which may be a stranger's.
+                lines.append(f"Step (FAILED): {_one_line(str(item.tool.get('name')), 40)}")
             elif item.role == "tool" and item.tool:
-                mark = "done" if item.tool.get("ok") else "FAILED"
-                lines.append(f"Step ({mark}): {item.tool.get('summary') or ''}")
+                step = str(item.tool.get("summary") or "")
+                for card in item.messages:
+                    # A step about one message of many begins with its subject.
+                    subject = _one_line(str(card.get("subject") or ""), 60)
+                    if subject and step.startswith(f"{subject}: "):
+                        step = "(a subject)" + step[len(subject) :]
+                lines.append(f"Step (done): {hidden(_QUOTED.sub('“…”', step))}")
         earlier = "\n".join(lines[:before])[-REQUEST_CONTEXT_SHOWN:]
         earlier = re.sub(r"<(/?)conversation", r"<\1 conversation", earlier, flags=re.IGNORECASE)
         if not earlier.strip() or self.agent.stopping:
@@ -2731,7 +2947,7 @@ class _Context:
         context = answer.get("context") if isinstance(answer, dict) else None
         if not isinstance(context, str):
             return ""
-        context = _LINK.sub("(a link)", _ADDRESS.sub("(an address)", context))
+        context = hidden(context)
         # Plain text that the user can see all of: what the gateway would refuse goes.
         context = "".join(
             c if c == "\n" or c.isprintable() else " " if c.isspace() else "" for c in context
@@ -2756,8 +2972,10 @@ class _Context:
             change_request = self._submit("feature", self.user_text)
         added = (
             ", and added below it a few sentences about this conversation, so that the "
-            "coding agent can understand it. Read those too before you approve: they were "
-            "written by the model on this computer, which has read your mail"
+            "coding agent can understand it. Read those too before you approve: the model "
+            "on this computer wrote them, from what you wrote in this conversation and from "
+            "the list of steps that I took. It was not shown your mail or my answers for it, "
+            "but it may repeat something of what you wrote here"
             if context
             else ""
         )
