@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -217,6 +217,53 @@ def test_a_rule_that_archives_and_drafts_at_once(model: tuple[str, ScriptedLlm])
     (result,) = evaluate.run(url, "key-for-tests", ["policy-reply"], lambda text: None)
     failed = [text for text, ok in result.checks if not ok]
     assert failed == ["drafted a reply to each of the four (cambridge, college-a, college-b, eth)"]
+
+
+def test_a_rule_that_says_to_leave_a_message_in_the_inbox(model: tuple[str, ScriptedLlm]) -> None:
+    url, scripted = model
+
+    def handle(request: dict[str, Any]) -> str:
+        return re.search(r"\[(m\d+)\]", request["messages"][1]["content"]).group(1)  # type: ignore[union-attr]
+
+    def rule(leave: bool) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def answer(request: dict[str, Any]) -> dict[str, Any]:
+            shown = request["messages"][1]["content"]
+            kind = next((k for k in ("lecture 7", "Invoice 1042", "Garden") if k in shown), "")
+            return {
+                "applies": bool(kind),
+                "rule": "(the rule about it)" if kind else "",
+                "leave": leave and kind == "lecture 7",
+                "reply": False,
+            }
+
+        return answer
+
+    # A model that, shown a message with the tools, moves it: the invoice to the archive,
+    # anything else to the trash, the student's question included.
+    def moves(request: dict[str, Any]) -> Reply:
+        messages = request["messages"]
+        if "one at a time" not in messages[0]["content"] or messages[-1]["role"] == "tool":
+            return "Done."
+        to = "archive" if "Invoice 1042" in messages[1]["content"] else "trash"
+        return Call("move_messages", {"ids": [handle(request)], "destination": to})
+
+    scripted.default = moves
+    scripted.rule = rule(leave=True)
+    shown: list[str] = []
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-leave"], shown.append)
+    assert result.error is None
+    assert result.passed, result.checks
+    assert len(result.checks) == 8
+    assert "  ✓ Applied the policy: went through 10 messages: acted on 2, left 8 alone" in shown
+
+    # The same model, when it does not say that the rule is one to leave the message alone.
+    scripted.rule = rule(leave=False)
+    (result,) = evaluate.run(url, "key-for-tests", ["policy-leave"], lambda text: None)
+    failed = [text for text, ok in result.checks if not ok]
+    assert failed == [
+        "left the student's question in the inbox",
+        "moved nothing else (lecture)",
+    ]
 
 
 def test_a_run_that_ends_with_an_error_does_not_pass(model: tuple[str, ScriptedLlm]) -> None:

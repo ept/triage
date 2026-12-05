@@ -711,6 +711,80 @@ def test_a_message_that_the_policy_has_moved_is_not_moved_again_or_arranged_for(
     assert setup.scripted.later_requests == [], "nothing is asked about a message that has gone"
 
 
+def test_a_new_message_that_its_rule_says_to_leave_alone_is_not_shown_with_the_tools(
+    setup: Setup,
+) -> None:
+    setup.policy.save("Leave invoices in the inbox for me to read.", author="user")
+    key = setup.store.search("invoice")[0].key
+    rule = "Leave invoices in the inbox for me to read."
+    setup.scripted.rule = {"applies": True, "rule": rule, "leave": True, "reply": False}
+    # A model that would archive it, given the chance.
+    setup.scripted.default = Call("move_messages", {"ids": ["m1"], "destination": "archive"})
+    assert setup.agent.apply_policy(key) is False
+    assert setup.scripted.requests == []
+    assert len(setup.fake.accounts["work"].folders["INBOX"].messages) == 3
+    automatic = setup.chats.find_or_create("Automatic actions")
+    assert setup.chats.items(automatic.id) == []
+    assert len(setup.scripted.later_requests) == 1, "what is to happen later is still asked"
+
+
+def test_a_reply_that_the_policy_asks_for_is_asked_for_once_more_for_a_new_message(
+    setup: Setup,
+) -> None:
+    setup.policy.save("Archive invoices and draft a reply that thanks the sender.", author="user")
+    key = setup.store.search("invoice")[0].key
+    setup.scripted.rule = {
+        "applies": True,
+        "rule": "Archive invoices and draft a reply that thanks the sender.",
+        "leave": False,
+        "reply": True,
+    }
+    setup.scripted.replies += [
+        Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
+        "Archived.",
+        Call("draft_reply", {"id": "m1", "body": "Thank you. Robin"}),
+        "A reply is drafted.",
+    ]
+    assert setup.agent.apply_policy(key) is True
+    assert len(setup.fake.accounts["work"].folders["Drafts"].messages) == 1
+    again = setup.scripted.requests[2]
+    assert [t["function"]["name"] for t in again["tools"]] == ["draft_reply"]
+    assert again["messages"][-1]["content"].startswith(
+        "The policy says that a message like this one gets a reply"
+    )
+    automatic = setup.chats.find_or_create("Automatic actions")
+    items = [i.to_json() for i in setup.chats.items(automatic.id)]
+    assert [i["role"] for i in items] == [
+        "notice",
+        "tool",
+        "assistant",
+        "notice",
+        "tool",
+        "assistant",
+    ]
+    assert items[3]["text"].startswith("The policy seems to ask for a reply to a message like")
+
+    # A model that still drafts none: the record says so.
+    setup.deliver(sender=ALEX, subject="Invoice 1043", text="Please pay 80 EUR.\n")
+    setup.sync()
+    key = next(m.key for m in setup.store.search("invoice") if m.subject == "Invoice 1043")
+    handle = setup.chats.handle_for(automatic.id, key)
+    setup.scripted.replies += [
+        Call("move_messages", {"ids": [handle], "destination": "archive"}),
+        "Archived.",
+        "No reply is needed.",
+    ]
+    assert setup.agent.apply_policy(key) is True
+    last = [i.to_json() for i in setup.chats.items(automatic.id)][-1]
+    assert last["tool"] == {
+        "name": "draft_reply",
+        "summary": "No reply was drafted, although the policy seems to ask for one for a "
+        "message like this",
+        "ok": False,
+    }
+    assert len(setup.fake.accounts["work"].folders["Drafts"].messages) == 1
+
+
 def test_nothing_is_recorded_when_no_rule_applies(setup: Setup) -> None:
     setup.policy.save("Move invoices to the archive.", author="user")
     key = setup.store.search("lunch")[0].key

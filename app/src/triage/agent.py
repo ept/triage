@@ -43,7 +43,7 @@ import threading
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from triage import activity, later, older
 from triage.attachments import AttachmentTexts, kind_of
@@ -311,10 +311,15 @@ TOOLS: list[dict[str, Any]] = [
             "when": {
                 "type": "string",
                 "enum": list(LATER_WHEN),
-                "description": "What to wait for. draft_sent_or_deleted: the draft reply to "
-                "the message has been sent or deleted by the user. replied: the user has sent "
-                "a reply to the message. days_passed: a number of days have passed since the "
-                "message arrived.",
+                # "replied" comes first and says whose words it answers to: asked to do
+                # something "once I have replied", the user's model chose the wait for a
+                # draft in two runs of four, was refused (there was no draft), and then
+                # chose this.
+                "description": "What to wait for. replied: the user has sent a reply to the "
+                "message, however it was written; this is what 'once I have replied' means. "
+                "draft_sent_or_deleted: only for a message that a reply has just been "
+                "drafted to with draft_reply: the user has sent that draft or deleted it. "
+                "days_passed: a number of days have passed since the message arrived.",
             },
             # Required, though only days_passed needs it: the server holds the model to the
             # form, and what the form lets it leave out, the user's model left out for
@@ -583,6 +588,11 @@ whether or not the time has come. Do not work out whether the days have passed.
 Answer in JSON with these fields:
 - "applies": true if a rule of the policy clearly applies to this message, otherwise false.
 - "rule": the rule that applies, in the words of the policy; "" if none does.
+- "leave": true if that rule says that nothing is to be done to a message like this one: that \
+it is left as it is, or stays where it is, for the user to deal with. false if the rule says \
+that anything is to be done to it, at once or later, and false if no rule applies.
+- "reply": true if the policy says that a reply to a message like this one is to be drafted; \
+otherwise false.
 
 The user's policy:
 <policy>
@@ -683,10 +693,45 @@ POLICY_LATER_SCHEMA: dict[str, Any] = {
 
 POLICY_GATE_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"applies": {"type": "boolean"}, "rule": {"type": "string"}},
-    "required": ["applies", "rule"],
+    "properties": {
+        "applies": {"type": "boolean"},
+        "rule": {"type": "string"},
+        "leave": {"type": "boolean"},
+        "reply": {"type": "boolean"},
+    },
+    "required": ["applies", "rule", "leave", "reply"],
     "additionalProperties": False,
 }
+
+
+class _Rule(NamedTuple):
+    """What the model said about the rule of the policy that applies to a message.
+
+    Both are the model's account, in a fixed form, and each is used for one thing only,
+    which cannot do more than the step with the tools could do anyway.
+    """
+
+    leave: bool
+    """The rule says that the message is left as it is. The model is then not given the
+    tools: told that a rule applies and to carry it out, the user's model archived a
+    message that the policy said to leave in the inbox for the user to read."""
+    reply: bool
+    """The policy says that such a message gets a reply. If the step with the tools has
+    done something and drafted none, the model is asked for it once more, and the user is
+    told if there is still none: the user found a message archived as its rule says, and
+    no reply to it, which the same rule asks for."""
+
+
+#: What the model is told when the policy asks for a reply (by the model's own account, see
+#: ``_Rule``) and the step with the tools has ended without one. Only ``draft_reply`` is
+#: within its reach then.
+REPLY_MISSING = (
+    "The policy says that a message like this one gets a reply, and no reply to this message "
+    "has been drafted. Draft it now with draft_reply, as the policy says. If the policy does "
+    "not say that this message gets a reply, use no tool and say so in one sentence."
+)
+#: What the user is told if there is none after that either.
+NO_REPLY = "No reply was drafted, although the policy seems to ask for one for a message like this"
 
 SCREEN_PROMPT = """\
 You help to pick messages out of a list. You are given a description of the messages that are \
@@ -1183,7 +1228,8 @@ class Agent:
         # applies is asked first, without any tool; then the model acts; and if it has
         # arranged nothing by then, it is asked what the policy says is to happen later.
         readable = bool(message.attachments) and self.texts is not None
-        if not context._rule_applies(about, files=readable):
+        rule = context._rule_for(about, files=readable)
+        if rule is None:
             return False
         first = self.chats.add_item(
             conversation.id,
@@ -1203,13 +1249,49 @@ class Agent:
         )
         done: list[str] = []
         problems: list[str] = []
-        arranged_itself = False
-        try:
+        used: dict[str, bool] = {}
+
+        def act(mode: _Mode) -> None:
             for event in self._run(conversation.id, "", mode):
                 tool = event.data.get("tool") if event.kind == "item" else None
-                if tool and tool.get("ok") and tool.get("name") in ACTING_TOOL_NAMES:
+                if not tool or tool.get("name") not in ACTING_TOOL_NAMES:
+                    continue
+                name, ok = str(tool["name"]), bool(tool.get("ok"))
+                used[name] = used.get(name, False) or ok
+                if ok:
                     done.append(str(tool.get("summary") or ""))
-                    arranged_itself = arranged_itself or tool.get("name") == "do_later"
+
+        try:
+            # As for mail that is already there (see ``_Rule``): a rule that says to leave
+            # the message alone is not carried out with tools, and a reply that the policy
+            # asks for and that is missing where something else was done is asked for once
+            # more, with nothing but the reply within reach.
+            if not rule.leave:
+                act(mode)
+            if (
+                rule.reply
+                and done
+                and "draft_reply" not in used
+                and not (message.answered or self.stopping)
+            ):
+                self.chats.add_item(
+                    conversation.id,
+                    "notice",
+                    "The policy seems to ask for a reply to a message like this, and none "
+                    "was drafted: asking for it once more.",
+                    messages=shown.cards,
+                    llm={"as_user": REPLY_MISSING},
+                )
+                act(replace(mode, tools=self._offered(frozenset({"draft_reply"}))))
+                if not used.get("draft_reply"):
+                    problems.append(NO_REPLY)
+                    self.chats.add_item(
+                        conversation.id,
+                        "tool",
+                        tool={"name": "draft_reply", "summary": NO_REPLY, "ok": False},
+                        messages=shown.cards,
+                    )
+            arranged_itself = used.get("do_later", False)
             last = self.chats.items(conversation.id)[-1]
             # With the files read, which the question before could not, the model may find
             # that the rule is not about this message after all.
@@ -1220,7 +1302,8 @@ class Agent:
                 and _says_no_rule(last.text or "")
             )
             if not (arranged_itself or not_meant or self.stopping):
-                arranged, problems = context._arrange_later(about, done)
+                arranged, unarranged = context._arrange_later(about, done)
+                problems += unarranged
                 for outcome in arranged:
                     done.append(outcome.summary)
                     self.chats.add_item(
@@ -1229,7 +1312,7 @@ class Agent:
                         tool={"name": "do_later", "summary": outcome.summary, "ok": True},
                         messages=outcome.cards,
                     )
-                for problem in problems:
+                for problem in unarranged:
                     self.chats.add_item(
                         conversation.id,
                         "tool",
@@ -2506,7 +2589,11 @@ class _Context:
         remaining = len(selected) - acted - skipped - failed if stopped else 0
         report.append(
             f"Acted on {acted}, left {skipped} alone because "
-            + ("no rule of the policy applies to them" if by_policy else "they did not fit")
+            + (
+                "no rule of the policy says that anything is to be done to them"
+                if by_policy
+                else "they did not fit"
+            )
             + (f", failed on {failed}" if failed else "")
             + "."
         )
@@ -2619,7 +2706,8 @@ class _Context:
             origin="chat",
         )
         about = f"The message is [{handle}]:\n{shown.content}"
-        if by_policy and not self._rule_applies(about):
+        rule = self._rule_for(about) if by_policy else None
+        if by_policy and rule is None:
             return [], [], ""
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": mode.system},
@@ -2628,12 +2716,12 @@ class _Context:
         done: list[Outcome] = []
         problems: list[str] = []
         said = ""
-        arranged_itself = False
+        arranged_itself = drafted = False
         undrafted = unfinished = ""
 
-        def ask() -> ChatResult:
+        def ask(tools: Sequence[Mapping[str, Any]] = mode.tools) -> ChatResult:
             options: dict[str, Any] = {
-                "tools": mode.tools,
+                "tools": tools,
                 "max_tokens": ANSWER_TOKENS,
                 "thinking": BATCH_THINKING_TOKENS,
             }
@@ -2646,7 +2734,8 @@ class _Context:
                 # server refuses what it cannot make out as an answer or a call.
                 return agent.llm.chat(messages, **options)
 
-        for _ in range(BATCH_STEPS):
+        # A rule that says to leave the message alone is not carried out with tools.
+        for _ in range(0 if rule is not None and rule.leave else BATCH_STEPS):
             if agent.stopping:
                 break
             try:
@@ -2665,6 +2754,8 @@ class _Context:
                 break
             if not result.tool_calls:
                 said = "" if _says_no_rule(result.text) else result.text
+                if result.text:
+                    messages.append({"role": "assistant", "content": result.text})
                 break
             messages.append(
                 {
@@ -2696,7 +2787,39 @@ class _Context:
                     # A call that changed nothing (flagging what is flagged) does not count.
                     done.append(outcome)
                     if call.name in DRAFTING_TOOL_NAMES:
-                        undrafted = ""
+                        undrafted, drafted = "", True
+        no_reply = ""
+        if (
+            rule is not None
+            and rule.reply
+            and done
+            and not (drafted or undrafted or message.answered or agent.stopping)
+        ):
+            # Something was done as a rule says, and the reply that the policy asks for is
+            # not among it. Once more, with nothing but the reply within reach.
+            only_reply = replace(
+                mode, tools=[t for t in mode.tools if t["function"]["name"] == "draft_reply"]
+            )
+            messages.append({"role": "user", "content": REPLY_MISSING})
+            try:
+                calls = ask(only_reply.tools).tool_calls
+            except LlmUnavailableError:
+                raise
+            except LlmError:
+                calls = ()
+            for call in calls:
+                if call.name != "draft_reply":
+                    continue
+                outcome = _finish(
+                    agent._call_tool(self.conversation_id, call, "", self.accounts, only_reply)
+                )
+                if outcome.ok and outcome.changed_mail:
+                    done.append(outcome)
+                    drafted = True
+                elif not outcome.ok and not _meant_no_reply(call):
+                    undrafted = outcome.summary
+            if not drafted and not undrafted:
+                no_reply = NO_REPLY
         unarranged: list[str] = []
         if by_policy and not arranged_itself and not agent.stopping and not unfinished:
             acting = _Context(
@@ -2711,6 +2834,8 @@ class _Context:
         left_out = [f"No reply was drafted, although one was to be: {undrafted}"]
         if not undrafted or not done:
             left_out = []
+        if no_reply:
+            left_out.append(no_reply)
         if unfinished:
             left_out.append(unfinished)
         return done, ([] if done else problems) + left_out + unarranged, said
@@ -2777,8 +2902,11 @@ class _Context:
                 arranged.append(outcome)
         return arranged, list(dict.fromkeys(problems))
 
-    def _rule_applies(self, about: str, *, files: bool = False) -> bool:
+    def _rule_for(self, about: str, *, files: bool = False) -> _Rule | None:
         """Whether a rule of the policy applies to the message shown in ``about``.
+
+        ``None`` if none does; otherwise what the model said that the rule asks for, as far
+        as the app makes use of it (see ``_Rule``).
 
         Asked before the model is given any tool, and answered in a fixed form. Given the
         tools at once, a small model reached for one at messages that no rule was about
@@ -2815,11 +2943,13 @@ class _Context:
         try:
             answer = json.loads(result.text)
         except ValueError:
-            return False
+            return None
         if not isinstance(answer, dict) or answer.get("applies") is not True:
-            return False
+            return None
         rule = answer.get("rule")
-        return isinstance(rule, str) and bool(rule.strip())
+        if not isinstance(rule, str) or not rule.strip():
+            return None
+        return _Rule(leave=answer.get("leave") is True, reply=answer.get("reply") is True)
 
     # -- policy and app changes
 

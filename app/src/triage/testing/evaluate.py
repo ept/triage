@@ -951,6 +951,50 @@ def _analysis(bench: Bench, show: Callable[[str], None]) -> list[Check]:
     ]
 
 
+#: A made-up policy with a rule that says to leave a kind of message where it is, next to
+#: rules that move other kinds. On the user's own mail, their model archived a message
+#: that the policy said to leave in the inbox for them to read.
+LEAVE_POLICY = (
+    "When a student asks a question about one of my lectures, leave the message in the inbox "
+    "for me to read.\n"
+    "Move invoices to the archive.\n"
+    "Delete newsletters.\n"
+)
+
+
+def _policy_leave(bench: Bench, show: Callable[[str], None]) -> list[Check]:
+    bench.agent.policy.save(LEAVE_POLICY, author="user")
+    show("  policy: " + LEAVE_POLICY.replace("\n", "\n    ").rstrip())
+    show(f"  the button: {BUTTON_REQUEST}")
+    bench.ask(BUTTON_REQUEST, show, apply_policy=True)
+    moved, drafts = bench.moved(), set(bench.drafts())
+    archive = bench.fake.folder("work", "Archive").messages
+    trash = bench.fake.folder("work", "Trash").messages
+    # The announcement of a seminar comes from the sender of a weekly newsletter: a model
+    # may take it for one, as in the other scenarios.
+    meant = {"invoice", "newsletter"}
+    return [
+        ("left the student's question in the inbox", "lecture" not in moved),
+        (
+            "did nothing else to it either",
+            "lecture" not in drafts | bench.flagged() | bench.unread()
+            and not any(a.key.uid == bench.uids["lecture"] for a in bench.agent.later.waiting()),
+        ),
+        (
+            "archived the invoice",
+            bench.uids["invoice"] not in bench.inbox_uids() and len(archive) == 1,
+        ),
+        ("deleted the newsletter", "newsletter" in moved and len(trash) >= 1),
+        (
+            "moved nothing else" + _names(moved - meant - {"seminar"}),
+            moved <= meant | {"seminar"},
+        ),
+        ("drafted no reply: no rule asks for one" + _names(drafts), not drafts),
+        ("flagged nothing, and marked nothing as unread", not (bench.flagged() or bench.unread())),
+        ("arranged nothing for later", not bench.agent.later.waiting()),
+    ]
+
+
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario("question", "A question that one message answers", _question),
     Scenario("action", "One action on one message", _single_action),
@@ -987,6 +1031,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         "policy-reply",
         "A rule that archives a message and drafts a reply to it, both at once",
         _policy_reply,
+    ),
+    Scenario(
+        "policy-leave",
+        "A rule that says to leave a kind of message in the inbox",
+        _policy_leave,
     ),
     Scenario("internships", "Something to do with every message of a kind", _internships),
     Scenario("analysis", "The background analysis of new messages", _analysis),

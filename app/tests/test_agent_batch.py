@@ -640,7 +640,10 @@ def test_applying_the_policy_puts_each_message_before_the_model_with_the_policy(
             "move_messages",
         ]
     report = model.seen["main"][0]["messages"][-1]["content"]
-    assert "left 3 alone because no rule of the policy applies to them." in report
+    assert (
+        "left 3 alone because no rule of the policy says that anything is to be done to them."
+        in report
+    )
 
 
 def test_the_button_applies_the_policy_without_asking_what_is_meant(setup: Setup) -> None:
@@ -1031,6 +1034,173 @@ def test_a_reply_that_could_not_be_drafted_is_told(setup: Setup) -> None:
     events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
     (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
     assert line["summary"] == "Minutes 2: Saved a draft reply to alex@example.com in Drafts"
+
+
+def reply_due(request: dict[str, Any]) -> dict[str, Any]:
+    """The model's answer about ``REPLY_RULE``, as the form asks for it now."""
+    applies = "Minutes 1" in request["messages"][1]["content"]
+    rule = "Archive the minutes ..." if applies else ""
+    return {"applies": applies, "rule": rule, "leave": False, "reply": applies}
+
+
+def test_a_reply_that_the_policy_asks_for_and_that_is_missing_is_asked_for_once_more(
+    setup: Setup,
+) -> None:
+    """The user found a message archived as its rule says, and no reply to it, which the
+    same rule asks for. Nothing had been refused: the model had not set out to write one."""
+    setup.policy.save(REPLY_RULE, author="user")
+    model = Model(setup, "The minutes are archived, with a reply.")
+
+    def archive_only(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        if messages[-1]["role"] == "user" and len(messages) > 2:
+            return Call("draft_reply", {"id": handle, "body": "Thank you. Robin"})
+        if messages[-1]["role"] == "tool":
+            return "Archived; a reply has been written already."
+        return Call("move_messages", {"ids": [handle], "destination": "archive"})
+
+    model.one = archive_only  # type: ignore[method-assign]
+    setup.scripted.rule = reply_due
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["summary"] == (
+        "Minutes 1: Moved 1 message to Archive; Saved a draft reply to alex@example.com in Drafts"
+    )
+    assert len(setup.fake.folder("work", "Drafts").messages) == 1
+    # It was asked with what went before, and with nothing but the reply within reach.
+    again = model.seen["one"][-1]
+    assert [t["function"]["name"] for t in again["tools"]] == ["draft_reply"]
+    assert [m["role"] for m in again["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert again["messages"][-1]["content"].startswith(
+        "The policy says that a message like this one gets a reply, and no reply to this "
+        "message has been drafted."
+    )
+    # The question whether a rule applies asks for it, in the fixed form.
+    asked = setup.scripted.rule_requests[0]["messages"][0]["content"]
+    assert '- "reply": true if the policy says that a reply to a message like this one' in asked
+
+    # If there is none after that either, the user is told, at the message.
+    def no_reply(messages: list[dict[str, Any]]) -> Reply:
+        if messages[-1]["role"] == "user" and len(messages) > 2:
+            return "The policy does not ask for one."
+        return archive_only(messages)
+
+    model.one = no_reply  # type: ignore[method-assign]
+    setup.scripted.rule = lambda request: {
+        "applies": "Minutes 2" in request["messages"][1]["content"],
+        "rule": "Archive the minutes ...",
+        "leave": False,
+        "reply": True,
+    }
+    setup.conversation = setup.chats.create().id
+    model.seen["main"].clear()
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    (line,) = [e.data["tool"] for e in events if e.kind == "item" and e.data.get("tool")][:-1]
+    assert line["ok"] is True
+    assert line["summary"] == (
+        "Minutes 2: Moved 1 message to Archive; No reply was drafted, although the policy "
+        "seems to ask for one for a message like this"
+    )
+    assert (
+        "although the policy seems to ask for one"
+        in (model.seen["main"][0]["messages"][-1]["content"])
+    )
+    assert len(setup.fake.folder("work", "Drafts").messages) == 1
+
+
+def test_a_reply_is_not_asked_for_again_without_reason(setup: Setup) -> None:
+    setup.policy.save(REPLY_RULE, author="user")
+    model = Model(setup, "Done.")
+
+    def run(one: Callable[[list[dict[str, Any]]], Reply], rule: Mapping[str, Any]) -> list[int]:
+        model.one = one  # type: ignore[method-assign]
+        model.seen["one"].clear()
+        setup.scripted.rule = lambda request: {
+            **rule,
+            "applies": "Minutes 1" in request["messages"][1]["content"],
+        }
+        setup.conversation = setup.chats.create().id
+        list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+        return [len(r["messages"]) for r in model.seen["one"]]
+
+    def flag(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        if messages[-1]["role"] == "tool":
+            return "Done."
+        made = sum(message["role"] == "assistant" for message in messages)
+        return Call("flag_messages", {"ids": [handle], "flagged": made == 0})
+
+    # The policy asks for no reply (by the model's own account): the step ends as it did.
+    assert run(flag, {"rule": "Flag the minutes.", "leave": False, "reply": False}) == [2, 4]
+    # Nothing was done, so the rule was not acted on: the model is not pressed for a reply
+    # to a message that it has just found to be none of the rule's.
+    said_no = {"rule": "Archive the minutes ...", "leave": False, "reply": True}
+    assert run(lambda messages: "Skipped", said_no) == [2]
+
+    # The reply is there: nothing to ask.
+    def both(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        made = sum(message["role"] == "assistant" for message in messages)
+        if made == 0:
+            return Call("flag_messages", {"ids": [handle], "flagged": True})
+        if made == 1:
+            return Call("draft_reply", {"id": handle, "body": "Thank you. Robin"})
+        return "Done."
+
+    assert run(both, said_no) == [2, 4, 6]
+    assert len(setup.fake.folder("work", "Drafts").messages) == 1
+
+
+def test_a_rule_that_says_to_leave_a_message_alone_is_not_carried_out(setup: Setup) -> None:
+    """The user's policy said of a kind of message that it stays in the inbox for them to
+    read. Told that a rule applies and to carry out what the policy says, the user's model
+    archived such a message, and named that very rule as its reason."""
+    policy = "Leave the minutes of meetings in the inbox for me to read.\nDelete advertisements.\n"
+    setup.policy.save(policy, author="user")
+    model = Model(setup, "Nothing was to be done.")
+
+    def eager(messages: list[dict[str, Any]]) -> Reply:
+        # A model that archives whatever it is shown with the tools.
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        if messages[-1]["role"] == "tool":
+            return "Archived, as the rule about minutes says."
+        return Call("move_messages", {"ids": [handle], "destination": "archive"})
+
+    def leave(request: dict[str, Any]) -> dict[str, Any]:
+        applies = "Minutes" in request["messages"][1]["content"]
+        rule = "Leave the minutes of meetings in the inbox for me to read." if applies else ""
+        return {"applies": applies, "rule": rule, "leave": applies, "reply": False}
+
+    model.one = eager  # type: ignore[method-assign]
+    setup.scripted.rule = leave
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 0, left 8 alone"
+    assert model.seen["one"] == [], "no message was shown with the tools"
+    assert len(setup.fake.folder("work", "INBOX").messages) == 8
+    assert not setup.fake.folder("work", "Archive").messages
+    report = model.seen["main"][0]["messages"][-1]["content"]
+    assert "left 8 alone because no rule of the policy says that anything is to be done" in report
+    asked = setup.scripted.rule_requests[0]["messages"][0]["content"]
+    assert '- "leave": true if that rule says that nothing is to be done to a message' in asked
+    # What the policy says is to happen later is still asked, in its fixed form: a model
+    # that takes "archive after three days" for "leave" must not lose the arrangement.
+    assert len(setup.scripted.later_requests) == 5
+    setup.scripted.later = {
+        "words": "Leave the minutes of meetings in the inbox for me to read.",
+        "later": [{"when": "days_passed", "days": 3, "action": "flag", "destination": ""}],
+    }
+    setup.conversation = setup.chats.create().id
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+    assert model.seen["one"] == []
+    assert len(setup.later.waiting()) == 5
 
 
 UNREADABLE = Failure("The model produced output that does not match the expected format")
