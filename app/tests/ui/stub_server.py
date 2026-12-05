@@ -622,13 +622,16 @@ class _Handler(BaseHTTPRequestHandler):
                 ]
                 self._json({"conversations": listing})
             case ("POST", ["api", "conversations"]):
-                new_id = max(b.conversations) + 1
+                new_id = max(b.conversations, default=1) + 1
                 b.conversations[new_id] = {
                     "id": new_id, "title": b.t("New conversation"), "updated": TIME, "items": [],
                 }  # fmt: skip
                 self._json({"id": new_id, "title": b.t("New conversation"), "updated": TIME})
             case ("GET", ["api", "conversations", cid]):
                 self._json(b.conversations[int(cid)])
+            case ("POST", ["api", "conversations", cid, "delete"]):
+                del b.conversations[int(cid)]
+                self._json({})
             case ("POST", ["api", "assistant", "stop"]):
                 b.stop_requested = True
                 self._json({})

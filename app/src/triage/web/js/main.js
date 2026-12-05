@@ -73,9 +73,10 @@ function init() {
   byId("error-dismiss").addEventListener("click", clearError);
 
   // A conversation that was just created gets its own address, without reloading it.
+  // And when the conversation that is shown was deleted, its address goes with it.
   setConversationListener((id) => {
-    if (id !== null && parseRoute().view === "chat") {
-      history.replaceState(null, "", `#chat/${encodeURIComponent(id)}`);
+    if (parseRoute().view === "chat") {
+      history.replaceState(null, "", id === null ? "#chat" : `#chat/${encodeURIComponent(id)}`);
     }
     refreshConversations();
   });

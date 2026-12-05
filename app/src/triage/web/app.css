@@ -163,6 +163,21 @@ textarea {
 }
 .conversation:hover { background: var(--surface); }
 .conversation.current { background: var(--surface); font-weight: 600; }
+.conversation-row { display: flex; align-items: center; gap: 0.25rem; }
+.conversation-row .conversation { flex: 1; min-width: 0; }
+/* The button that deletes a conversation stays out of the way until its row is pointed at
+   or reached with the keyboard. Where nothing can hover (a touch screen), it is always there. */
+.conversation-delete {
+  flex: none; padding: 0 0.4rem; line-height: 1.4; background: transparent;
+  border-color: transparent; color: var(--muted); opacity: 0;
+}
+.conversation-row:hover .conversation-delete, .conversation-delete:focus-visible { opacity: 1; }
+@media (hover: none) { .conversation-delete { opacity: 1; } }
+.conversation-delete:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); }
+.conversation-row.confirming { flex-wrap: wrap; padding: 0.25rem 0.5rem; border-radius: 6px; background: var(--surface); }
+.conversation-question { flex: 1 1 100%; font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.danger { color: var(--danger); border-color: var(--danger); }
+button.danger:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger); }
 
 .status { margin-top: auto; font-size: 0.88rem; }
 .account { margin-bottom: 0.4rem; }

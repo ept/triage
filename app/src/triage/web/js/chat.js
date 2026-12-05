@@ -316,25 +316,77 @@ export async function applyPolicyToInbox() {
   submit(APPLY_POLICY, { applyPolicy: true });
 }
 
+// The conversations in the sidebar, as the backend last listed them, and the one that the user
+// is being asked about deleting, if any.
+let listed = [];
+let askingToDelete = null;
+
+function conversationRow(conversation) {
+  const current = conversation.id === conversationId;
+  const title = conversation.title || "Conversation";
+  if (conversation.id === askingToDelete) {
+    // Deleting cannot be undone, so it takes a second click, here in the row.
+    const cancel = () => {
+      askingToDelete = null;
+      renderConversations();
+    };
+    return el("li", { class: "conversation-row confirming" },
+      el("span", { class: "conversation-question", title, text: `Delete “${title}”?` }),
+      el("button", {
+        type: "button", class: "small danger", text: "Delete",
+        on: { click: () => deleteConversation(conversation.id) },
+      }),
+      el("button", { type: "button", class: "small", text: "Cancel", on: { click: cancel } }));
+  }
+  return el("li", { class: "conversation-row" },
+    el("a", {
+      class: `conversation${current ? " current" : ""}`,
+      href: `#chat/${encodeURIComponent(conversation.id)}`,
+      "aria-current": current ? "true" : null,
+      title: formatTime(conversation.updated),
+      text: title,
+    }),
+    el("button", {
+      type: "button", class: "conversation-delete", text: "×",
+      title: "Delete this conversation",
+      "aria-label": `Delete the conversation “${title}”`,
+      on: {
+        click: () => {
+          askingToDelete = conversation.id;
+          renderConversations();
+          byId("conversation-list").querySelector(".confirming button:last-child")?.focus();
+        },
+      },
+    }));
+}
+
+function renderConversations() {
+  const list = clear(byId("conversation-list"));
+  for (const conversation of listed) list.append(conversationRow(conversation));
+  if (listed.length === 0) {
+    list.append(el("li", { class: "hint", text: "No conversations yet." }));
+  }
+}
+
+async function deleteConversation(id) {
+  askingToDelete = null;
+  const deleted = await attempt(() => api.deleteConversation(id));
+  if (deleted && id === conversationId) {
+    // The one that is shown: an empty, new conversation takes its place.
+    await showConversation(null);
+    onConversationChanged(null);
+  } else {
+    await refreshConversations();
+  }
+}
+
 /** Fills the list of conversations in the sidebar. */
 export async function refreshConversations() {
   await attempt(async () => {
     const { conversations } = await api.conversations();
-    const list = clear(byId("conversation-list"));
-    for (const conversation of conversations || []) {
-      const current = conversation.id === conversationId;
-      list.append(el("li", {},
-        el("a", {
-          class: `conversation${current ? " current" : ""}`,
-          href: `#chat/${encodeURIComponent(conversation.id)}`,
-          "aria-current": current ? "true" : null,
-          title: formatTime(conversation.updated),
-          text: conversation.title || "Conversation",
-        })));
-    }
-    if ((conversations || []).length === 0) {
-      list.append(el("li", { class: "hint", text: "No conversations yet." }));
-    }
+    listed = conversations || [];
+    if (!listed.some((conversation) => conversation.id === askingToDelete)) askingToDelete = null;
+    renderConversations();
   });
 }
 

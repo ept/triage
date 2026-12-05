@@ -114,3 +114,29 @@ def test_undone_operations_are_remembered(chats: ChatStore) -> None:
     chats.mark_undone(5, by=9)
     assert chats.undone() == {3, 5}
     assert chats.undoing() == {5: 9}
+
+
+def test_a_deleted_conversation_takes_its_items_and_ids_with_it(chats: ChatStore) -> None:
+    kept = chats.create("Kept")
+    gone = chats.create("Gone")
+    key = MessageKey("robin@example.org", "INBOX", 7, 42)
+    chats.add_item(kept.id, "user", "Stay")
+    chats.add_item(gone.id, "user", "Go")
+    assert chats.handle_for(kept.id, key) == "m1"
+    assert chats.handle_for(gone.id, key) == "m1"
+    chats.mark_undone(3)
+
+    assert chats.delete(gone.id) is True
+    assert chats.delete(gone.id) is False, "there is nothing left to delete"
+
+    assert [c.id for c in chats.conversations()] == [kept.id]
+    assert chats.conversation(gone.id) is None
+    assert chats.items(gone.id) == []
+    assert chats.key_for(gone.id, "m1") is None
+    # The other conversation is untouched, and so is what does not belong to a conversation.
+    assert [i.text for i in chats.items(kept.id)] == ["Stay"]
+    assert chats.key_for(kept.id, "m1") == key
+    assert chats.undone() == {3}
+    # A new conversation does not get the number of the deleted one, which an address in
+    # the user's window may still name.
+    assert chats.create().id > gone.id

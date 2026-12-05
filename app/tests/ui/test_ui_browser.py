@@ -137,6 +137,64 @@ def test_sending_a_message_streams_the_reply(ui: Session) -> None:
     ui.assert_clean()
 
 
+def test_a_conversation_is_deleted_from_the_sidebar(ui: Session) -> None:
+    page = ui.open("#chat/1")
+    # A second conversation, so that there is one to keep.
+    page.locator("#new-conversation").click()
+    page.locator("#composer-text").fill("What is new?")
+    page.locator("#composer-text").press("Enter")
+    expect(page.locator(".item-assistant:not(.streaming)")).to_have_count(1)
+    rows = page.locator("#conversation-list li")
+    expect(rows).to_have_count(2)
+    assert page.url.endswith("#chat/2")
+
+    # The button asks first, in the row; "Cancel" leaves everything as it was.
+    first = rows.filter(has_text="This week's deadlines")
+    first.hover()
+    first.get_by_role("button", name="Delete the conversation “This week's deadlines”").click()
+    expect(first).to_contain_text("Delete “This week's deadlines”?")
+    first.get_by_role("button", name="Cancel").click()
+    expect(page.locator("#conversation-list a")).to_have_count(2)
+    assert ui.backend.seen("POST", "/api/conversations/1/delete") == []
+
+    # Deleting a conversation other than the one shown leaves the shown one alone.
+    first.hover()
+    first.locator(".conversation-delete").click()
+    first.get_by_role("button", name="Delete", exact=True).click()
+    expect(page.locator("#conversation-list a")).to_have_count(1)
+    assert ui.backend.seen("POST", "/api/conversations/1/delete") == [{}]
+    assert 1 not in ui.backend.conversations
+    assert page.url.endswith("#chat/2")
+    expect(page.locator(".item-user .bubble")).to_have_text("What is new?")
+
+    # Deleting the one that is shown leaves an empty, new conversation, at its address.
+    last = rows.first
+    last.hover()
+    last.locator(".conversation-delete").click()
+    last.get_by_role("button", name="Delete", exact=True).click()
+    expect(page.locator("#conversation-list")).to_have_text("No conversations yet.")
+    expect(page.locator("#chat-heading")).to_have_text("New conversation")
+    expect(page.locator(".item-user")).to_have_count(0)
+    assert page.url.endswith("#chat")
+    assert ui.backend.conversations == {}
+    ui.assert_clean()
+
+
+def test_a_refused_deletion_is_reported_and_nothing_is_lost(ui: Session) -> None:
+    page = ui.open("#chat/1")
+    ui.backend.fail_next(
+        "POST", "/api/conversations/1/delete", 409, "busy", "The assistant is still at work."
+    )
+    row = page.locator("#conversation-list li")
+    row.hover()
+    row.locator(".conversation-delete").click()
+    row.get_by_role("button", name="Delete", exact=True).click()
+    expect(page.locator("#error-text")).to_have_text("The assistant is still at work.")
+    expect(page.locator("#conversation-list a")).to_have_text(["This week's deadlines"])
+    expect(page.locator("#chat-heading")).to_have_text("This week's deadlines")
+    assert page.url.endswith("#chat/1")
+
+
 def test_shift_enter_starts_a_new_line(ui: Session) -> None:
     page = ui.open()
     box = page.locator("#composer-text")

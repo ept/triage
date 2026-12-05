@@ -30,7 +30,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from triage import activity, older
-from triage.agent import Agent
+from triage.agent import AUTOMATIC_TITLE, Agent
 from triage.analysis import Analyser
 from triage.attachments import AttachmentTexts, kind_of
 from triage.chats import ChatStore, Item, decode_key, encode_key, message_card
@@ -177,6 +177,8 @@ class App:
             time_zone=lambda: self.settings.get().time_zone,
         )
         self._agent_lock = threading.Lock()
+        #: The conversation in which the assistant answers the user, while it does.
+        self._answering: int | None = None
         # Places at which the mail server has no message, as far as it was asked.
         self._not_on_server: set[tuple[str, activity.Place]] = set()
         self._stopping = threading.Event()
@@ -446,6 +448,11 @@ class App:
                 self.post_message,
                 methods=["POST"],
             ),
+            Route(
+                "/api/conversations/{conversation_id:int}/delete",
+                self.delete_conversation,
+                methods=["POST"],
+            ),
             Route("/api/messages/{key}", self.message),
             Route("/api/messages/{key}/html", self.message_html),
             Route("/api/messages/{key}/attachments/{number:int}/text", self.attachment_text),
@@ -551,6 +558,40 @@ class App:
         items = [self._item_json(item, requests) for item in self.chats.items(conversation_id)]
         return JSONResponse({**conversation.to_json(), "items": items})
 
+    def delete_conversation(self, request: Request) -> Response:
+        """Remove a conversation that the user no longer needs. It cannot be brought back.
+
+        Not while the assistant is at work in it: what it writes next would have nowhere to
+        go. Other conversations can be removed meanwhile.
+        """
+        conversation_id = request.path_params["conversation_id"]
+        conversation = self.chats.conversation(conversation_id)
+        if conversation is None:
+            raise Problem(404, "not_found", "There is no such conversation.")
+        free = self._agent_lock.acquire(blocking=False)
+        try:
+            if not free:
+                answering = self._answering
+                # Work that nobody asked for in a conversation (the policy applied to new
+                # mail, things arranged for later) is recorded in the automatic one.
+                in_use = (
+                    conversation.title == AUTOMATIC_TITLE
+                    if answering is None
+                    else answering == conversation_id
+                )
+                if in_use:
+                    raise Problem(
+                        409,
+                        "busy",
+                        "The assistant is still at work in this conversation. Stop it, or "
+                        "wait until it has finished, and then delete the conversation.",
+                    )
+            self.chats.delete(conversation_id)
+        finally:
+            if free:
+                self._agent_lock.release()
+        return JSONResponse({})
+
     async def post_message(self, request: Request) -> Response:
         conversation_id = request.path_params["conversation_id"]
         body = await self._body(request)
@@ -586,6 +627,7 @@ class App:
             yield frame("error", {"message": "The assistant is still busy with another question."})
             yield frame("done", {})
             return
+        self._answering = conversation_id
         try:
             for event in self.agent.reply(conversation_id, text, apply_policy=apply_policy):
                 yield frame(event.kind, event.data)
@@ -594,6 +636,7 @@ class App:
             yield frame("error", {"message": "Something went wrong inside the app."})
             yield frame("done", {})
         finally:
+            self._answering = None
             self._agent_lock.release()
 
     # -- messages

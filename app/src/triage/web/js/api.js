@@ -109,6 +109,7 @@ export const api = {
   conversations: () => json("GET", "api/conversations"),
   newConversation: () => json("POST", "api/conversations", {}),
   conversation: (id) => json("GET", `api/conversations/${segment(id)}`),
+  deleteConversation: (id) => json("POST", `api/conversations/${segment(id)}/delete`, {}),
 
   /**
    * Sends a chat message and reads the streamed answer. `onEvent(name, data)` is called for

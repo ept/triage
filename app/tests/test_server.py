@@ -14,6 +14,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from triage import server
+from triage.agent import AUTOMATIC_TITLE
 from triage.chats import encode_key
 from triage.gateway import Recipient
 from triage.server import KEEP_ALIVE_SECONDS, App
@@ -227,6 +228,77 @@ def test_only_one_question_at_a_time(setup: Setup) -> None:
     assert [kind for kind, _ in events] == ["error", "done"]
     assert "busy" in events[0][1]["message"]
     assert setup.http.get(f"/api/conversations/{conversation}").json()["items"] == []
+
+
+def test_a_conversation_can_be_deleted(setup: Setup) -> None:
+    kept = setup.http.post("/api/conversations").json()["id"]
+    gone = setup.http.post("/api/conversations").json()["id"]
+    setup.scripted.replies += [Call("search_mail", {"query": "invoice"}), "See [m1]."]
+    setup.chat(gone, "What should I pay?")
+
+    assert setup.http.post(f"/api/conversations/{gone}/delete").json() == {}
+
+    listed = setup.http.get("/api/conversations").json()["conversations"]
+    assert [c["id"] for c in listed] == [kept]
+    assert setup.http.get(f"/api/conversations/{gone}").status_code == 404
+    assert (
+        setup.http.post(f"/api/conversations/{gone}/messages", json={"text": "x"}).status_code
+        == 404
+    )
+    # Deleting it again, or one that never was, is an error that says so.
+    for missing in (gone, 999):
+        response = setup.http.post(f"/api/conversations/{missing}/delete")
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "not_found"
+    # The mail that the conversation was about is still there.
+    assert setup.app.store.search("invoice")
+
+
+def test_a_conversation_in_which_the_assistant_works_is_not_deleted(setup: Setup) -> None:
+    busy = setup.http.post("/api/conversations").json()["id"]
+    other = setup.http.post("/api/conversations").json()["id"]
+    automatic = setup.app.chats.find_or_create(AUTOMATIC_TITLE).id
+
+    # While the assistant answers in one conversation, that one stays; others may go.
+    assert setup.app._agent_lock.acquire(blocking=False)
+    setup.app._answering = busy
+    try:
+        refused = setup.http.post(f"/api/conversations/{busy}/delete")
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "busy"
+        assert setup.http.post(f"/api/conversations/{other}/delete").status_code == 200
+        # While it works on its own (the policy on new mail), it writes to the automatic one.
+        setup.app._answering = None
+        assert setup.http.post(f"/api/conversations/{automatic}/delete").status_code == 409
+        assert setup.http.post(f"/api/conversations/{busy}/delete").status_code == 200
+    finally:
+        setup.app._answering = None
+        setup.app._agent_lock.release()
+    listed = setup.http.get("/api/conversations").json()["conversations"]
+    assert [c["id"] for c in listed] == [automatic]
+
+    # Once it is free, the automatic conversation can be deleted too. The next automatic
+    # action starts a new one.
+    assert setup.http.post(f"/api/conversations/{automatic}/delete").status_code == 200
+    assert setup.app.chats.find_or_create(AUTOMATIC_TITLE).id > automatic
+    # And the lock was given back each time.
+    assert not setup.app._agent_lock.locked()
+
+
+def test_answering_is_known_only_while_it_lasts(setup: Setup) -> None:
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    seen: list[int | None] = []
+    reply = setup.app.agent.reply
+
+    def watched(*args: Any, **kwargs: Any) -> Any:
+        seen.append(setup.app._answering)
+        return reply(*args, **kwargs)
+
+    setup.app.agent.reply = watched  # type: ignore[method-assign]
+    setup.scripted.replies += ["Hello."]
+    setup.chat(conversation, "Hi")
+    assert seen == [conversation]
+    assert setup.app._answering is None
 
 
 def test_html_messages_are_served_for_a_sandboxed_frame(setup: Setup) -> None:

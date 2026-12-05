@@ -209,6 +209,18 @@ class ChatStore:
                 "UPDATE conversations SET title = ? WHERE id = ?", (title, conversation_id)
             )
 
+    def delete(self, conversation_id: int) -> bool:
+        """Remove a conversation with all that belongs to it alone: its items and the ids it
+        gave to messages. Returns whether there was such a conversation.
+
+        What a conversation led to is kept elsewhere and stays: the mail itself, the operation
+        log and what was undone, requests to the coding agent, proposals for the policy, and
+        what was arranged for later. Numbers of conversations are not used again.
+        """
+        with self._lock:
+            cursor = self._db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            return cursor.rowcount > 0
+
     # -- items ---------------------------------------------------------------------------
 
     def _item(self, row: Sequence[Any]) -> Item:
