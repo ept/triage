@@ -84,16 +84,18 @@
       </section>
 
       <section id="view-policy" class="view" aria-labelledby="policy-heading" hidden>
-        <header class="view-head"><h2 id="policy-heading">Policy</h2></header>
-        <p class="hint">
-          Your rules for what should happen with your email. The policy stays on this computer.
-        </p>
-        <div id="policy-proposals"></div>
-        <label for="policy-text" class="visually-hidden">Policy text</label>
-        <textarea id="policy-text" class="policy-text" rows="14" spellcheck="true"></textarea>
-        <div class="row">
-          <button type="button" id="policy-save">Save</button>
-          <span id="policy-updated" class="hint"></span>
+        <div class="policy-editor">
+          <header class="view-head"><h2 id="policy-heading">Policy</h2></header>
+          <p class="hint">
+            Your rules for what should happen with your email. The policy stays on this computer.
+          </p>
+          <div id="policy-proposals"></div>
+          <label for="policy-text" class="visually-hidden">Policy text</label>
+          <textarea id="policy-text" class="policy-text" spellcheck="true"></textarea>
+          <div class="row">
+            <button type="button" id="policy-save">Save</button>
+            <span id="policy-updated" class="hint"></span>
+          </div>
         </div>
         <label class="row setting" for="policy-automatic">
           <input type="checkbox" id="policy-automatic">

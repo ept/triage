@@ -436,6 +436,17 @@ def test_policy_view(ui: Session) -> None:
     expect(save).to_be_disabled()
     expect(page.locator("#policy-updated")).to_contain_text("Last changed")
 
+    # The editor takes the height of the window that the alert and the pending proposal above
+    # it leave, and the Save button below it is still in sight.
+    window = page.viewport_size
+    assert window is not None
+    box, button = editor.bounding_box(), save.bounding_box()
+    assert box is not None
+    assert button is not None
+    assert box["height"] > 0.5 * window["height"]
+    assert box["y"] + box["height"] <= button["y"]
+    assert button["y"] + button["height"] <= window["height"]
+
     # Reject the pending proposal.
     proposal = page.locator("#policy-proposals .proposal")
     expect(proposal.locator(".diff-add")).to_have_text("+Always flag mail from Kim.")

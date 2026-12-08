@@ -305,7 +305,10 @@ button.danger:hover:not(:disabled) { background: var(--danger-bg); border-color:
 
 /* ---------- policy ---------- */
 
-.policy-text { font-family: var(--mono); font-size: 0.9rem; min-height: 12rem; }
+/* The editor fills the window as far down as the Save button, which is thus in sight when the
+   view is scrolled to its top; everything else on the page lies below, a scroll away. */
+.policy-editor { flex: none; min-height: 100%; display: flex; flex-direction: column; }
+.policy-text { flex: 1 1 12rem; font-family: var(--mono); font-size: 0.9rem; min-height: 12rem; resize: none; }
 .policy-version { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.6rem 0.8rem; margin-top: 0.6rem; background: var(--surface); }
 .policy-version pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.88rem; margin: 0; }
 .link-button { background: none; border: none; padding: 0.15rem 0; color: var(--accent); text-align: left; }
