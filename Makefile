@@ -94,8 +94,8 @@ install-coding: docker-running
 	    exit 1; }
 	$(DOCKER) build --tag "$(CODING_IMAGE)" coding
 
-# Builds the wrapper, runs its self-test (a window may open and close by itself, for about
-# half a minute) and replaces the application only if that passes.
+# Builds the wrapper, runs its self-test (two windows may open and close by themselves, for
+# about a minute) and replaces the application only if that passes.
 install-app:
 	cd trusted/wrapper && ./make-app.sh "$(APPLICATIONS)"
 

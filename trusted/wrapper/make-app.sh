@@ -8,8 +8,8 @@
 # is the program built from the source next to this script, the icon, and Info.plist.
 # Nothing is downloaded beyond what `cargo build --locked` needs.
 #
-# The new program's self-test runs here, as part of the build (a window opens and closes by
-# itself, for about half a minute), so that the application does not have to run it when it
+# The new program's self-test runs here, as part of the build (two windows open and close by
+# themselves, for about a minute), so that the application does not have to run it when it
 # is first started. If it does not pass, the application is not installed, and the one that
 # was there stays.
 set -eu

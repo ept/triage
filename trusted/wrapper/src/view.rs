@@ -16,13 +16,17 @@
 //!   wrapper runs), and service workers and shared workers (which run outside the page);
 //! * it may navigate (as a whole, or in a frame) only within the app's origin;
 //! * it cannot open windows, start downloads, or use the camera, microphone or location;
+//!   a request for a window on an address of the app is answered by the wrapper with a window
+//!   of its own, whose web view is confined in all the ways listed here ([`Shared`]);
 //! * the interfaces that do not go through proxies (WebRTC for direct connections between
 //!   browsers, WebTransport over UDP) are removed from every frame before any page script runs;
 //! * there is no channel from its pages to this program, with one exception: when a page
 //!   tries to go to another address or to open a window on one, the attempt is stopped, and
 //!   the address is reported (to `stopped`). The wrapper takes that as a request to open a
-//!   link, and asks the user in a window of its own (see [`crate::links`]). Pages are told
-//!   that this is so ([`ANNOUNCE`]), so that the app can make the links in emails clickable.
+//!   link, and asks the user in a window of its own (see [`crate::links`]); an attempt to
+//!   open a window on an address of the app is a request for a further window on the app.
+//!   Pages are told that this is so ([`ANNOUNCE`]), so that the app can make the links in
+//!   emails clickable and show a message in a window of its own.
 
 use std::net::SocketAddr;
 
@@ -37,18 +41,21 @@ pub enum Stopped {
     Permission,
 }
 
-/// Whether the web view may navigate to `url`: only within the app's own origin, written
-/// exactly as `http://<address>:<port>`. `about:blank` and `about:srcdoc` are documents
-/// without an address of their own, which the app uses for frames that show an email.
-pub fn navigation_allowed(url: &str, app: SocketAddr) -> bool {
-    if url == "about:blank" || url == "about:srcdoc" {
-        return true;
-    }
+/// Whether `url` is an address of the app: within its origin, written exactly as
+/// `http://<address>:<port>`.
+pub fn within_app(url: &str, app: SocketAddr) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     rest[..end] == app.to_string()
+}
+
+/// Whether the web view may navigate to `url`: only within the app's own origin.
+/// `about:blank` and `about:srcdoc` are documents without an address of their own, which the
+/// app uses for frames that show an email.
+pub fn navigation_allowed(url: &str, app: SocketAddr) -> bool {
+    url == "about:blank" || url == "about:srcdoc" || within_app(url, app)
 }
 
 /// The rules that keep the web view from loading anything but the app, in the format of
@@ -154,25 +161,58 @@ const REMOVE_DIRECT_CONNECTIONS: &str = r#"
 
 /// Runs in every frame before any script of the page, and tells the app that it is shown by
 /// this wrapper, in which following a link to another site asks the user whether to open it in
-/// their browser. (In an ordinary browser the app leaves such links dead.) Nothing depends on
+/// their browser (`opensLinks`; in an ordinary browser the app leaves such links dead), and in
+/// which asking for a window on an address of the app opens one (`opensWindows`; a wrapper
+/// from before that took such a request for a link that cannot be opened). Nothing depends on
 /// the app believing it: every attempt to leave is stopped and asked about either way.
 pub const ANNOUNCE: &str = r#"
 (() => {
   try {
     Object.defineProperty(window, "emailTriageWrapper", {
-      value: Object.freeze({ opensLinks: true }), writable: false, configurable: false,
+      value: Object.freeze({ opensLinks: true, opensWindows: true }),
+      writable: false, configurable: false,
     });
   } catch (ignored) {}
 })();
 "#;
 
-/// Applies every restriction to a web view that is going to show the app at `app`, with the
-/// proxy that listens on `proxy_port` as its only way out. `stopped` is told what was stopped
-/// here and the address concerned; that is all a page can make this program hear.
+/// What the web views that show the app have in common: the one store that their cookies are
+/// kept in (in memory only on macOS). The first window opens a session with the gateway, which
+/// answers with a cookie; a further window on the app (a message in a window of its own) is
+/// only served because it presents the same cookie. Nothing else is shared: every web view is
+/// built by [`restrict`], which applies every restriction to it anew, and loads nothing before
+/// [`block_other_addresses`] has been applied to it as well.
+pub struct Shared {
+    #[cfg(target_os = "macos")]
+    store: objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>,
+    #[cfg(not(target_os = "macos"))]
+    context: wry::WebContext,
+}
+
+impl Shared {
+    /// To be called on the window thread. Fails if the store cannot be set up as the
+    /// confinement needs it on this system; the app must then not be shown.
+    pub fn new() -> Result<Shared, String> {
+        #[cfg(target_os = "macos")]
+        let shared = Shared {
+            store: data_store()?,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let shared = Shared {
+            context: wry::WebContext::new(None),
+        };
+        Ok(shared)
+    }
+}
+
+/// A web view that is going to show the app at `app`, with every restriction applied to it,
+/// and with the proxy that listens on `proxy_port` as its only way out. It keeps its cookies
+/// where the other web views of `shared` keep theirs. `stopped` is told what was stopped here
+/// and the address concerned; that is all a page can make this program hear.
 ///
 /// Fails if a restriction cannot be applied on this system; the app must then not be shown.
 pub fn restrict<'a>(
-    builder: WebViewBuilder<'a>,
+    shared: &'a mut Shared,
     app: SocketAddr,
     proxy_port: u16,
     stopped: impl Fn(Stopped, &str) + Clone + Send + Sync + 'static,
@@ -182,8 +222,10 @@ pub fn restrict<'a>(
     #[cfg(target_os = "macos")]
     let builder = {
         use wry::WebViewBuilderExtMacos;
-        builder.with_webview_configuration(configuration()?)
+        WebViewBuilder::new().with_webview_configuration(configuration(&shared.store)?)
     };
+    #[cfg(not(target_os = "macos"))]
+    let builder = WebViewBuilder::new_with_web_context(&mut shared.context);
     let builder = builder
         .with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
             host: "127.0.0.1".into(),
@@ -230,30 +272,30 @@ const SWITCHED_OFF: &[&str] = &[
     "SharedWorkerEnabled",
 ];
 
-/// A configuration for the web view that opens no connections ahead of time, keeps nothing
-/// on disk, and has the features in [`SWITCHED_OFF`] and WebRTC switched off.
+/// What every setting below says when an interface that it needs is not there.
+#[cfg(target_os = "macos")]
+fn missing(what: &str) -> String {
+    format!("this version of WebKit has no {what}, which is needed to confine the web view")
+}
+
+/// A store for the web views' cookies and the like that keeps nothing on disk, and through
+/// which no connections are opened ahead of time.
 ///
 /// WebKit "preconnects": when a link is clicked, it opens a connection to the link's address
 /// at once, before the navigation handler is asked and without consulting the content rules.
 /// To an address on the same machine, that connection also bypasses the proxy. Nothing is
 /// sent over it, but a page could reach every local port that way, so it is switched off.
 ///
-/// All of this is only reachable through WebKit interfaces that Apple has not published,
-/// although they have been there for years. If an interface is missing, or a setting does
-/// not take, this fails rather than leave the web view less confined than it claims. A
-/// feature that this WebKit does not list at all is taken not to exist in it; `--self-test`
-/// checks the effect, not the settings.
+/// This is only reachable through WebKit interfaces that Apple has not published, although
+/// they have been there for years. If an interface is missing, or the setting does not take,
+/// this fails rather than leave the web views less confined than they claim.
 #[cfg(target_os = "macos")]
-fn configuration() -> Result<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>, String> {
+fn data_store() -> Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String> {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
-    use objc2_foundation::{NSArray, NSString};
-    use objc2_web_kit::{WKPreferences, WKWebViewConfiguration, WKWebsiteDataStore};
+    use objc2_web_kit::WKWebsiteDataStore;
 
-    let missing = |what: &str| {
-        format!("this version of WebKit has no {what}, which is needed to confine the web view")
-    };
     let main_thread =
         MainThreadMarker::new().ok_or_else(|| "not called on the window thread".to_string())?;
     let settings_class = AnyClass::get(c"_WKWebsiteDataStoreConfiguration")
@@ -276,25 +318,6 @@ fn configuration() -> Result<objc2::rc::Retained<objc2_web_kit::WKWebViewConfigu
     if !WKWebsiteDataStore::class().responds_to(sel!(_initWithConfiguration:)) {
         return Err(missing("_initWithConfiguration:"));
     }
-    for (selector, name) in [
-        (
-            sel!(_setPeerConnectionEnabled:),
-            "_setPeerConnectionEnabled:",
-        ),
-        (sel!(_peerConnectionEnabled), "_peerConnectionEnabled"),
-        (sel!(_setEnabled:forFeature:), "_setEnabled:forFeature:"),
-        (sel!(_isEnabledForFeature:), "_isEnabledForFeature:"),
-    ] {
-        if !WKPreferences::class().responds_to(selector) {
-            return Err(missing(name));
-        }
-    }
-    if !WKPreferences::class()
-        .metaclass()
-        .responds_to(sel!(_features))
-    {
-        return Err(missing("+[WKPreferences _features]"));
-    }
 
     // SAFETY: the class exists and its instances respond to the three selectors, whose
     // signatures are `- (instancetype)initNonPersistentConfiguration`,
@@ -316,11 +339,54 @@ fn configuration() -> Result<objc2::rc::Retained<objc2_web_kit::WKWebViewConfigu
     let store: Option<Retained<WKWebsiteDataStore>> = unsafe {
         msg_send![WKWebsiteDataStore::alloc(main_thread), _initWithConfiguration: &*settings]
     };
-    let store = store.ok_or("WebKit did not create a data store")?;
+    store.ok_or_else(|| "WebKit did not create a data store".to_string())
+}
+
+/// A configuration for one web view: it keeps what it keeps in `store` (see [`data_store`]),
+/// and has the features in [`SWITCHED_OFF`] and WebRTC switched off. Every web view gets a
+/// configuration of its own, so that nothing but the store is shared between them.
+///
+/// The switches are only reachable through WebKit interfaces that Apple has not published,
+/// although they have been there for years. If an interface is missing, or a setting does
+/// not take, this fails rather than leave the web view less confined than it claims. A
+/// feature that this WebKit does not list at all is taken not to exist in it; `--self-test`
+/// checks the effect, not the settings.
+#[cfg(target_os = "macos")]
+fn configuration(
+    store: &objc2_web_kit::WKWebsiteDataStore,
+) -> Result<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>, String> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{ClassType, MainThreadMarker, msg_send, sel};
+    use objc2_foundation::{NSArray, NSString};
+    use objc2_web_kit::{WKPreferences, WKWebViewConfiguration};
+
+    let main_thread =
+        MainThreadMarker::new().ok_or_else(|| "not called on the window thread".to_string())?;
+    for (selector, name) in [
+        (
+            sel!(_setPeerConnectionEnabled:),
+            "_setPeerConnectionEnabled:",
+        ),
+        (sel!(_peerConnectionEnabled), "_peerConnectionEnabled"),
+        (sel!(_setEnabled:forFeature:), "_setEnabled:forFeature:"),
+        (sel!(_isEnabledForFeature:), "_isEnabledForFeature:"),
+    ] {
+        if !WKPreferences::class().responds_to(selector) {
+            return Err(missing(name));
+        }
+    }
+    if !WKPreferences::class()
+        .metaclass()
+        .responds_to(sel!(_features))
+    {
+        return Err(missing("+[WKPreferences _features]"));
+    }
+
     // SAFETY: called on the main thread, as the marker shows.
     let configuration = unsafe { WKWebViewConfiguration::new(main_thread) };
     // SAFETY: both objects are valid, and this is the main thread.
-    unsafe { configuration.setWebsiteDataStore(&store) };
+    unsafe { configuration.setWebsiteDataStore(store) };
 
     // SAFETY: the configuration is valid, and this is the main thread.
     let preferences = unsafe { configuration.preferences() };
@@ -448,6 +514,33 @@ mod tests {
             "",
         ] {
             assert!(!navigation_allowed(url, app), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_window_is_only_asked_for_on_an_address_of_the_app() {
+        let app: SocketAddr = "127.0.0.1:8102".parse().unwrap();
+        for url in [
+            "http://127.0.0.1:8102/message.html#m-12",
+            "http://127.0.0.1:8102/",
+            "http://127.0.0.1:8102",
+        ] {
+            assert!(within_app(url, app), "{url}");
+        }
+        // A window without an address is not one on the app, although a frame may be empty.
+        for url in [
+            "about:blank",
+            "about:srcdoc",
+            "",
+            "http://127.0.0.1:8103/message.html",
+            "http://127.0.0.1:8102.example.org/message.html",
+            "http://example.org@127.0.0.1:8102/",
+            "https://127.0.0.1:8102/message.html",
+            "https://example.org/message.html",
+            "javascript:1",
+            "data:text/html,x",
+        ] {
+            assert!(!within_app(url, app), "{url}");
         }
     }
 }

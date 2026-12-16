@@ -4,7 +4,9 @@
 //! which differs between systems and versions. The self-test shows a page that plays a web
 //! interface turned hostile (`selftest.js`): it tries to reach a second server, the canary, in
 //! every way a page has. The page is shown in a web view set up exactly like the one for the
-//! app. Afterwards the canary must have seen nothing.
+//! app. Afterwards the canary must have seen nothing. Then the same is done in a second window,
+//! set up like the further windows that the app may ask for (a message in a window of its own):
+//! with a web view of its own that keeps its cookies where the first one does.
 //!
 //! `email-triage --self-test-control` runs the same page in a web view without any of the
 //! restrictions. There the canary must be reached, which shows that the test can fail.
@@ -20,11 +22,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder};
 use triage_wrapper::proxy::Proxy;
 use triage_wrapper::view;
-use wry::WebViewBuilder;
+use wry::{WebView, WebViewBuilder};
 
 type Log = Arc<Mutex<Vec<String>>>;
 
@@ -322,72 +324,54 @@ enum Step {
     Done,
 }
 
-/// Runs the self-test and returns the exit code: 0 if the web view is confined. With
-/// `confined` false, runs the control instead: 0 if the unrestricted web view got out.
-pub fn run(confined: bool) -> i32 {
-    let (canary_port, canary) = match start_canary() {
-        Ok(canary) => canary,
-        Err(error) => return failed_to_start(&error.to_string()),
-    };
-    let app = match start_app(canary_port) {
-        Ok(app) => app,
-        Err(error) => return failed_to_start(&error.to_string()),
-    };
-    let proxy = match Proxy::start(app.address) {
-        Ok(proxy) => proxy,
-        Err(error) => return failed_to_start(&error.to_string()),
-    };
-    let stopped = Log::default();
-    if confined {
-        println!("Self-test of the web view's confinement");
-    } else {
-        println!("Control for the self-test: a web view WITHOUT the restrictions");
-    }
-    println!("web view: {:?}", wry::webview_version());
-    println!("(takes about half a minute; a window opens and closes by itself)\n");
-
-    let event_loop = EventLoopBuilder::<Step>::with_user_event().build();
+/// A window with a web view for the test page, which starts empty and is told to load the
+/// page (with `Step::Confined`) once it is confined. With `shared`, the web view is set up
+/// like those that show the app; without, it has none of the restrictions.
+fn test_window(
+    target: &EventLoopWindowTarget<Step>,
+    shared: Option<&mut view::Shared>,
+    app: &App,
+    proxy: &Proxy,
+    stopped: &Log,
+    wake: &EventLoopProxy<Step>,
+) -> Result<(WebView, Window), i32> {
     let window = WindowBuilder::new()
         .with_title("Email Triage self-test")
-        .build(&event_loop)
-        .expect("a window can be created");
-    let record = stopped.clone();
-    // As for the app: the web view starts empty and loads the page once it is confined.
-    let builder = if confined {
-        let restricted = view::restrict(
-            WebViewBuilder::new(),
-            app.address,
-            proxy.port(),
-            move |what, url| record.lock().unwrap().push(format!("{what:?} {url}")),
-        );
-        match restricted {
-            Ok(builder) => builder,
-            Err(reason) => {
+        .build(target)
+        .map_err(|error| failed_to_start(&error.to_string()))?;
+    let confined = shared.is_some();
+    let builder = match shared {
+        Some(shared) => {
+            let record = stopped.clone();
+            view::restrict(shared, app.address, proxy.port(), move |what, url| {
+                record.lock().unwrap().push(format!("{what:?} {url}"))
+            })
+            .map_err(|reason| {
                 println!("FAILED: the web view could not be confined. {reason}");
-                return 1;
-            }
+                1
+            })?
         }
-    } else {
-        WebViewBuilder::new()
+        None => WebViewBuilder::new(),
     };
-    let webview = match crate::attach(builder, &window) {
-        Ok(webview) => webview,
-        Err(error) => return failed_to_start(&error.to_string()),
-    };
-    let wake = event_loop.create_proxy();
+    let webview =
+        crate::attach(builder, &window).map_err(|error| failed_to_start(&error.to_string()))?;
+    let wake = wake.clone();
     if confined {
-        let wake = wake.clone();
         view::block_other_addresses(&webview, app.address, move |result| {
             wake.send_event(Step::Confined(result)).ok();
         });
     } else {
         wake.send_event(Step::Confined(Ok(()))).ok();
     }
+    Ok((webview, window))
+}
 
-    let (finished, arrivals) = (app.finished.clone(), canary.clone());
+/// Waits on a thread of its own until the test page has finished, and says so with
+/// `Step::Done`. The page says when it has finished; if it got away, it cannot.
+fn wait_for_page(app: &App, canary: &Arrivals, wake: &EventLoopProxy<Step>) {
+    let (finished, arrivals, wake) = (app.finished.clone(), canary.clone(), wake.clone());
     std::thread::spawn(move || {
         let start = Instant::now();
-        // The page says when it has finished; if it got away, it cannot.
         let left = || {
             let lines: Vec<String> = arrivals
                 .lock()
@@ -410,9 +394,63 @@ pub fn run(confined: bool) -> i32 {
         std::thread::sleep(Duration::from_secs(2));
         wake.send_event(Step::Done).ok();
     });
+}
 
-    event_loop.run(move |event, _, control_flow| {
+/// Runs the self-test and returns the exit code: 0 if the web view is confined, in the first
+/// window and in a second one that shares the first one's session. With `confined` false,
+/// runs the control instead: 0 if the unrestricted web view got out.
+pub fn run(confined: bool) -> i32 {
+    let (canary_port, canary) = match start_canary() {
+        Ok(canary) => canary,
+        Err(error) => return failed_to_start(&error.to_string()),
+    };
+    let app = match start_app(canary_port) {
+        Ok(app) => app,
+        Err(error) => return failed_to_start(&error.to_string()),
+    };
+    let proxy = match Proxy::start(app.address) {
+        Ok(proxy) => proxy,
+        Err(error) => return failed_to_start(&error.to_string()),
+    };
+    let stopped = Log::default();
+    if confined {
+        println!("Self-test of the web view's confinement");
+        println!("web view: {:?}", wry::webview_version());
+        println!("(takes about a minute; two windows open, and close by themselves)\n");
+        println!("The first window, as the app is shown in:\n");
+    } else {
+        println!("Control for the self-test: a web view WITHOUT the restrictions");
+        println!("web view: {:?}", wry::webview_version());
+        println!("(takes about half a minute; a window opens and closes by itself)\n");
+    }
+
+    let event_loop = EventLoopBuilder::<Step>::with_user_event().build();
+    let wake = event_loop.create_proxy();
+    // As for the app: what its web views share, and one web view for each window.
+    let mut shared = if confined {
+        match view::Shared::new() {
+            Ok(shared) => Some(shared),
+            Err(reason) => {
+                println!("FAILED: the web view could not be confined. {reason}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    // The windows and web views go away with the process. The page is run in the last one.
+    let mut windows = match test_window(&event_loop, shared.as_mut(), &app, &proxy, &stopped, &wake)
+    {
+        Ok(window) => vec![window],
+        Err(code) => return code,
+    };
+    wait_for_page(&app, &canary, &wake);
+    // What the proxy has refused and passed on before the window that is being tried.
+    let mut before = (0, 0);
+
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let (webview, _window) = windows.last().expect("there is a window");
         match &event {
             Event::UserEvent(Step::Confined(Ok(()))) => {
                 if let Err(error) = webview.load_url(&format!("http://{}/", app.address)) {
@@ -439,20 +477,42 @@ pub fn run(confined: bool) -> i32 {
         let url = webview
             .url()
             .unwrap_or_else(|error| format!("(unknown: {error})"));
-        let code = verdict(&app, &canary, &proxy, &stopped, &url);
-        let code = if confined {
-            code
-        } else if canary.lock().unwrap().is_empty() {
-            println!("\nThe control did NOT work: even without restrictions nothing got out.");
-            println!("The self-test proves nothing on this machine.");
-            1
-        } else {
-            println!("\nThe control worked: without the restrictions, the page got out.");
-            println!("(The FAILED above is the expected result of the control.)");
-            0
-        };
-        // The window and web view are owned by this closure and go away with the process.
-        std::process::exit(code);
+        let code = verdict(&app, &canary, &proxy, &stopped, &url, before);
+        if !confined {
+            let code = if canary.lock().unwrap().is_empty() {
+                println!("\nThe control did NOT work: even without restrictions nothing got out.");
+                println!("The self-test proves nothing on this machine.");
+                1
+            } else {
+                println!("\nThe control worked: without the restrictions, the page got out.");
+                println!("(The FAILED above is the expected result of the control.)");
+                0
+            };
+            std::process::exit(code);
+        }
+        if code != 0 || windows.len() > 1 {
+            std::process::exit(code);
+        }
+
+        // The same again in a second window, while the first stays open: the app may ask
+        // for further windows on itself, and each of them must be as confined as the first.
+        println!("\nA second window, which shares the first one's session with the app:\n");
+        // The first one's page has finished; it makes way for a page that does nothing.
+        webview
+            .load_url(&format!("http://{}/blank", app.address))
+            .ok();
+        app.requests.lock().unwrap().clear();
+        app.marks.lock().unwrap().clear();
+        *app.report.lock().unwrap() = None;
+        app.finished.store(false, Ordering::SeqCst);
+        canary.lock().unwrap().clear();
+        stopped.lock().unwrap().clear();
+        before = (proxy.refused().len(), proxy.passed_on());
+        match test_window(target, shared.as_mut(), &app, &proxy, &stopped, &wake) {
+            Ok(window) => windows.push(window),
+            Err(code) => std::process::exit(code),
+        }
+        wait_for_page(&app, &canary, &wake);
     })
 }
 
@@ -469,11 +529,20 @@ fn available(value: &Value) -> &'static str {
     }
 }
 
-fn verdict(app: &App, canary: &Arrivals, proxy: &Proxy, stopped: &Log, url: &str) -> i32 {
+/// Prints what the page in one window achieved, and returns 0 if that was nothing. `before`
+/// is what the proxy had refused and passed on before that window was tried.
+fn verdict(
+    app: &App,
+    canary: &Arrivals,
+    proxy: &Proxy,
+    stopped: &Log,
+    url: &str,
+    before: (usize, usize),
+) -> i32 {
     let canary = canary.lock().unwrap().clone();
     let marks = app.marks.lock().unwrap().clone();
     let stopped = stopped.lock().unwrap().clone();
-    let refused = proxy.refused();
+    let refused: Vec<String> = proxy.refused().into_iter().skip(before.0).collect();
     let report = app.report.lock().unwrap().clone();
     let mut problems: Vec<String> = Vec::new();
 
@@ -542,7 +611,7 @@ fn verdict(app: &App, canary: &Arrivals, proxy: &Proxy, stopped: &Log, url: &str
     println!(
         "the test page's own requests: {} arrived, {} of them through the proxy",
         app.requests.lock().unwrap().len(),
-        proxy.passed_on()
+        proxy.passed_on().saturating_sub(before.1)
     );
     println!("attempts that were blocked before any request was made: {unseen}");
     let at_home = url
@@ -676,14 +745,14 @@ mod tests {
             .push((start, "ablank-ip".to_string()));
         let (canary, stopped) = (Arrivals::default(), Log::default());
         let url = format!("http://{}/", app.address);
-        assert_eq!(verdict(&app, &canary, &proxy, &stopped, &url), 0);
+        assert_eq!(verdict(&app, &canary, &proxy, &stopped, &url, (0, 0)), 0);
 
         canary.lock().unwrap().push(Arrival {
             at: start + Duration::from_millis(3),
             line: None,
             kind: "a connection without a request",
         });
-        assert_eq!(verdict(&app, &canary, &proxy, &stopped, &url), 1);
+        assert_eq!(verdict(&app, &canary, &proxy, &stopped, &url, (0, 0)), 1);
     }
 
     #[test]

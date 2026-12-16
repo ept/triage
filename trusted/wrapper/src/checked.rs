@@ -27,8 +27,8 @@ use triage_host::settings;
 pub const RECORD: &str = "wrapper-self-test.json";
 /// The file in the data directory with the output of the last automatic self-test.
 pub const OUTPUT: &str = "wrapper-self-test.log";
-/// The self-test takes about half a minute; after this long it counts as failed.
-const PATIENCE: Duration = Duration::from_secs(180);
+/// The self-test takes about a minute; after this long it counts as failed.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// What a pass of the self-test is a statement about.
 #[derive(Clone, Debug, PartialEq, Eq)]

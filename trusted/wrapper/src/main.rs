@@ -3,7 +3,9 @@
 //! Opens a window that shows the app's web interface and nothing else (see `view.rs`), starts
 //! the sandboxes like `triage up` does, and asks in a window of its own before any message goes
 //! to the coding agent, and before a link from the app is opened in the system's browser (see
-//! `links.rs`). The mail accounts are set up in another window of its own (`accounts.rs`).
+//! `links.rs`). When the app asks for a window on one of its own addresses (a message in a
+//! window of its own), the wrapper opens one that is confined like the first. The mail
+//! accounts are set up in another window of its own (`accounts.rs`).
 //! It also starts the local model's server, in a sandbox (`model.rs`). Quitting stops the
 //! sandboxes and the model.
 //!
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Window, WindowBuilder, WindowId};
@@ -41,6 +43,9 @@ use triage_wrapper::view::{self, Stopped};
 use wry::{WebView, WebViewBuilder};
 
 const NAME: &str = "Email Triage";
+/// How many further windows on the app there can be at a time. When the app asks for one
+/// more, the oldest shows what was asked for.
+const MAX_FURTHER: usize = 8;
 
 /// What other threads (and the handlers of the web views) tell the window thread.
 enum Message {
@@ -52,9 +57,16 @@ enum Message {
     Confined(Result<(), String>),
     /// Supervision has ended, with an error unless the user asked for it.
     Ended(Result<(), String>),
-    /// A page in the app's window tried to go to this address, or to open a window on it,
-    /// and was stopped. If it is a link, the user is asked whether to open it in the browser.
+    /// A page of the app tried to go to this address outside the app, or to open a window on
+    /// it, and was stopped. If it is a link, the user is asked whether to open it in the
+    /// browser.
     Leaving(String),
+    /// A page of the app asked for a window on this address of the app, and got none from its
+    /// web view. The wrapper opens one of its own.
+    Further(String),
+    /// The further window with this id is confined to the app (or could not be), and may now
+    /// load its address.
+    FurtherConfined(WindowId, Result<(), String>),
     /// The user chose an answer in the window with this id (an approval, or a link).
     Decided(WindowId, Decision, Option<String>),
     /// The user wants the window with the mail accounts (from the menu).
@@ -78,6 +90,9 @@ enum Message {
     /// The user wants the app's window loaded afresh (from the menu).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Reload,
+    /// The user wants the window in front closed (from the menu).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Close,
     /// The sandboxes have been stopped after the user quit.
     Stopped,
 }
@@ -86,6 +101,36 @@ enum Message {
 struct Pane {
     webview: WebView,
     window: Window,
+}
+
+/// A further window on the app, which a page of the app asked for.
+struct Further {
+    /// The address that was asked for, which the window is loaded with.
+    url: String,
+    /// Whether the web view is confined to the app. It loads nothing before.
+    confined: bool,
+    pane: Pane,
+}
+
+/// What the web views that show the app report to the window thread. Everything that is
+/// stopped stays stopped (`--self-test` shows that this works); an attempt to go elsewhere is
+/// passed on as a request to open a link, and an attempt to open a window on an address of the
+/// app as a request for a further window. That is all a page can make this program do.
+fn report(
+    wake: EventLoopProxy<Message>,
+    app: SocketAddr,
+) -> impl Fn(Stopped, &str) + Clone + Send + Sync + 'static {
+    let wake = Arc::new(Mutex::new(wake));
+    move |what: Stopped, url: &str| {
+        let message = match what {
+            Stopped::NewWindow if view::within_app(url, app) => Message::Further(url.to_string()),
+            Stopped::Navigation | Stopped::NewWindow => Message::Leaving(url.to_string()),
+            Stopped::Download | Stopped::Permission => return,
+        };
+        if let Ok(wake) = wake.lock() {
+            wake.send_event(message).ok();
+        }
+    }
 }
 
 /// Puts a web view into a window.
@@ -102,15 +147,30 @@ pub(crate) fn attach(builder: WebViewBuilder<'_>, window: &Window) -> wry::Resul
     }
 }
 
-fn open(
+fn open<'a>(
     target: &EventLoopWindowTarget<Message>,
     title: &str,
     size: (f64, f64),
-    builder: impl FnOnce(&Window) -> WebViewBuilder<'static>,
+    builder: impl FnOnce(&Window) -> WebViewBuilder<'a>,
 ) -> Result<Pane, String> {
-    let window = WindowBuilder::new()
+    open_at(target, title, size, None, builder)
+}
+
+/// Like [`open`], at a place on the screen if one is given.
+fn open_at<'a>(
+    target: &EventLoopWindowTarget<Message>,
+    title: &str,
+    size: (f64, f64),
+    place: Option<PhysicalPosition<i32>>,
+    builder: impl FnOnce(&Window) -> WebViewBuilder<'a>,
+) -> Result<Pane, String> {
+    let mut window = WindowBuilder::new()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(size.0, size.1))
+        .with_inner_size(LogicalSize::new(size.0, size.1));
+    if let Some(place) = place {
+        window = window.with_position(place);
+    }
+    let window = window
         .build(target)
         .map_err(|error| format!("could not open a window: {error}"))?;
     let webview = attach(builder(&window), &window)
@@ -162,7 +222,7 @@ fn check_confinement(
     if !checked::passed_before(data, &subject) {
         frontend.say(
             "Checking that the web view on this machine is confined to the app. This takes \
-             about half a minute, and a window opens and closes by itself. It happens once \
+             about a minute, and two windows open and close by themselves. It happens once \
              for each version of the system's web view and of this program (and while the \
              program is built, if `make-app.sh` builds it).",
         );
@@ -314,13 +374,26 @@ fn menu_bar(wake: EventLoopProxy<Message>) -> Option<muda::Menu> {
         Some(Accelerator::new(Modifiers::META, Code::KeyR)),
     );
     view.append(&reload).ok()?;
-    menu.append_items(&[&app, &edit, &view]).ok()?;
+    // Not the predefined item: that one would also close the app's window, which quits.
+    let window = Submenu::new("Window", true);
+    let close = MenuItem::with_id(
+        "close",
+        "Close Window",
+        true,
+        Some(Accelerator::new(Modifiers::META, Code::KeyW)),
+    );
+    window
+        .append_items(&[&PredefinedMenuItem::minimize(None), &close])
+        .ok()?;
+    menu.append_items(&[&app, &edit, &view, &window]).ok()?;
     menu.init_for_nsapp();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id() == "quit" {
             wake.send_event(Message::Quit).ok();
         } else if event.id() == "reload" {
             wake.send_event(Message::Reload).ok();
+        } else if event.id() == "close" {
+            wake.send_event(Message::Close).ok();
         } else if event.id() == "accounts" {
             wake.send_event(Message::ShowAccounts).ok();
         } else if event.id() == "model" {
@@ -343,6 +416,12 @@ struct Windows {
     /// The app's interface, once it is running, and the proxy it reaches the app through.
     app: Option<Pane>,
     proxy: Option<Proxy>,
+    /// Further windows on the app that its pages have asked for, oldest first.
+    further: Vec<Further>,
+    /// Where the app is served, and what its web views share (the session with the gateway).
+    /// Declared after the windows, which are dropped first.
+    app_address: Option<SocketAddr>,
+    shared: Option<view::Shared>,
     /// The address to load in the app's window as soon as the window is confined.
     waiting_to_load: Option<String>,
     /// Open questions: the window, and where the answer goes. Dropping an entry answers no.
@@ -384,13 +463,7 @@ impl Windows {
                     self.show_status(target);
                 }
             }
-            Message::Ui(Request::Warn(text)) => {
-                let html = pages::warning_page(&text);
-                if let Ok(pane) = open_own(target, "Warning", (520.0, 260.0), html, &self.wake) {
-                    pane.window.set_focus();
-                    self.warnings.insert(pane.window.id(), pane);
-                }
-            }
+            Message::Ui(Request::Warn(text)) => self.warn(target, &text),
             Message::Ui(Request::Approve {
                 what,
                 text,
@@ -409,6 +482,8 @@ impl Windows {
                 }
             }
             Message::Leaving(url) => self.ask_about_link(target, &url),
+            Message::Further(url) => self.show_further(target, &url),
+            Message::FurtherConfined(id, result) => self.load_further(target, id, result),
             Message::ShowAccounts => self.show_accounts(target),
             Message::ShowModel => self.show_model(target),
             // The user must not be left wondering why the app does not answer any more: the
@@ -477,6 +552,7 @@ impl Windows {
                     (Err(reason), _, _) => {
                         // Never show the app in a window that is not confined.
                         self.app = None;
+                        self.further.clear();
                         self.error = Some(format!(
                             "The window could not be confined to the app, so the app is not \
                              shown. {reason}"
@@ -486,6 +562,7 @@ impl Windows {
                 }
                 if self.error.is_some() && !self.quitting {
                     self.app = None;
+                    self.further.clear();
                     self.show_status(target);
                 }
             }
@@ -495,6 +572,7 @@ impl Windows {
                 }
                 self.error = Some(result.err().unwrap_or_else(|| "It has stopped.".into()));
                 self.app = None;
+                self.further.clear();
                 self.show_status(target);
             }
             Message::Quit => self.quit(),
@@ -505,9 +583,141 @@ impl Windows {
                     pane.webview.reload().ok();
                 }
             }
+            Message::Close => {
+                // Any window but the main one, which is closed by quitting.
+                let main = |pane: &Option<Pane>| {
+                    pane.as_ref().is_some_and(|pane| pane.window.is_focused())
+                };
+                if !main(&self.app) && !main(&self.status) {
+                    let focused = self.secondary().find(|window| window.is_focused());
+                    if let Some(id) = focused.map(Window::id) {
+                        self.closed(id);
+                    }
+                }
+            }
             Message::Stopped => return true,
         }
         false
+    }
+
+    /// Every window but the app's and the one that shows the progress of starting.
+    fn secondary(&self) -> impl Iterator<Item = &Window> {
+        let single = [&self.accounts, &self.model];
+        let link = self.link.iter().map(|(pane, _link)| pane);
+        let questions = self.questions.values().map(|(pane, _answer)| pane);
+        single
+            .into_iter()
+            .flatten()
+            .chain(link)
+            .chain(questions)
+            .chain(self.warnings.values())
+            .chain(self.further.iter().map(|further| &further.pane))
+            .map(|pane| &pane.window)
+    }
+
+    /// A page of the app asked for a window on `url`, an address of the app: a message in a
+    /// window of its own, say. Its web view gave it none. The wrapper opens one of its own,
+    /// confined like the first, and loads the address there once it is confined. What the
+    /// page decides is the address and no more: not the title of the window, its size or its
+    /// place. A page cannot make a window go away either: with as many open as there can be,
+    /// the oldest shows the new address.
+    fn show_further(&mut self, target: &EventLoopWindowTarget<Message>, url: &str) {
+        let (Some(app), Some(proxy), Some(shared)) =
+            (self.app_address, &self.proxy, &mut self.shared)
+        else {
+            return;
+        };
+        // Not before the app's own window shows the app, and has its session.
+        let app_shown = self.app.is_some() && self.waiting_to_load.is_none();
+        if self.quitting || !app_shown || url.len() > links::MAX_LENGTH {
+            return;
+        }
+        if let Some(open) = self.further.iter().find(|further| further.url == url) {
+            open.pane.window.set_focus();
+            return;
+        }
+        if self.further.len() >= MAX_FURTHER {
+            let mut oldest = self.further.remove(0);
+            oldest.url = url.to_string();
+            // One that is not confined yet loads its address when it is (`load_further`).
+            if !oldest.confined || oldest.pane.webview.load_url(url).is_ok() {
+                oldest.pane.window.set_focus();
+                self.further.push(oldest);
+            }
+            return;
+        }
+        // A little down and to the right of the app's window, and of each other.
+        let step = 32 * (self.further.len() as i32 + 1);
+        let place = self.app.as_ref().and_then(|pane| {
+            let corner = pane.window.outer_position().ok()?;
+            Some(PhysicalPosition::new(corner.x + step, corner.y + step))
+        });
+        let stopped = report(self.wake.clone(), app);
+        let pane = view::restrict(shared, app, proxy.port(), stopped).and_then(|builder| {
+            // The window starts empty. The address is loaded when `FurtherConfined` arrives.
+            open_at(target, "Message", (780.0, 820.0), place, move |_window| {
+                builder
+            })
+        });
+        match pane {
+            Ok(pane) => {
+                pane.window.set_focus();
+                let (wake, id) = (self.wake.clone(), pane.window.id());
+                view::block_other_addresses(&pane.webview, app, move |result| {
+                    wake.send_event(Message::FurtherConfined(id, result)).ok();
+                });
+                self.further.push(Further {
+                    url: url.to_string(),
+                    confined: false,
+                    pane,
+                });
+            }
+            Err(error) => self.not_opened(target, &error),
+        }
+    }
+
+    /// Says that a further window could not be opened, unless a warning is open already: a
+    /// page can ask for windows as often as it likes.
+    fn not_opened(&mut self, target: &EventLoopWindowTarget<Message>, error: &str) {
+        if self.warnings.is_empty() {
+            self.warn(target, &format!("The window was not opened: {error}."));
+        }
+    }
+
+    /// Loads the address of a further window that is now confined. One that could not be
+    /// confined is closed: the app is never shown in a window that is not.
+    fn load_further(
+        &mut self,
+        target: &EventLoopWindowTarget<Message>,
+        id: WindowId,
+        confined: Result<(), String>,
+    ) {
+        let Some(index) = self
+            .further
+            .iter()
+            .position(|further| further.pane.window.id() == id)
+        else {
+            return;
+        };
+        let further = &mut self.further[index];
+        let loaded = confined.and_then(|()| {
+            further.confined = true;
+            let loaded = further.pane.webview.load_url(&further.url);
+            loaded.map_err(|error| error.to_string())
+        });
+        if let Err(error) = loaded {
+            self.further.remove(index);
+            self.not_opened(target, &error);
+        }
+    }
+
+    /// Tells the user something in a window of its own.
+    fn warn(&mut self, target: &EventLoopWindowTarget<Message>, text: &str) {
+        let html = pages::warning_page(text);
+        if let Ok(pane) = open_own(target, "Warning", (520.0, 260.0), html, &self.wake) {
+            pane.window.set_focus();
+            self.warnings.insert(pane.window.id(), pane);
+        }
     }
 
     /// Opens the window with the mail accounts, or brings it to the front.
@@ -648,17 +858,9 @@ impl Windows {
         let app = SocketAddr::from((Ipv4Addr::LOCALHOST, ui_port));
         let proxy = Proxy::start(app).map_err(|error| format!("no proxy: {error}"))?;
         let proxy_port = proxy.port();
-        // Everything that is stopped stays stopped (`--self-test` shows that this works). An
-        // attempt to go elsewhere is also passed on, as a request to open a link.
-        let wake = Arc::new(Mutex::new(self.wake.clone()));
-        let stopped = move |what: Stopped, url: &str| {
-            if matches!(what, Stopped::Navigation | Stopped::NewWindow)
-                && let Ok(wake) = wake.lock()
-            {
-                wake.send_event(Message::Leaving(url.to_string())).ok();
-            }
-        };
-        let builder = view::restrict(WebViewBuilder::new(), app, proxy_port, stopped)?;
+        let stopped = report(self.wake.clone(), app);
+        let shared = self.shared.insert(view::Shared::new()?);
+        let builder = view::restrict(shared, app, proxy_port, stopped)?;
         // The window starts empty. The app is loaded when `Confined` arrives.
         let pane = open(target, NAME, (1180.0, 800.0), move |_window| builder)?;
         pane.window.set_focus();
@@ -668,6 +870,7 @@ impl Windows {
         });
         self.waiting_to_load = Some(url.to_string());
         self.proxy = Some(proxy);
+        self.app_address = Some(app);
         self.app = Some(pane);
         self.status = None;
         Ok(())
@@ -685,6 +888,7 @@ impl Windows {
         self.link = None;
         self.accounts = None;
         self.model = None;
+        self.further.clear();
         self.app = None;
         // Its memory is free again while the containers are still being stopped.
         if let Some(local) = &self.local {
@@ -727,6 +931,12 @@ impl Windows {
             self.accounts = None;
         } else if self.model.as_ref().map(|pane| pane.window.id()) == Some(id) {
             self.model = None;
+        } else if let Some(index) = self
+            .further
+            .iter()
+            .position(|further| further.pane.window.id() == id)
+        {
+            self.further.remove(index);
         } else {
             // Closing a question without answering it means no.
             self.questions.remove(&id);
@@ -811,6 +1021,9 @@ fn main() {
         error: None,
         app: None,
         proxy: None,
+        further: Vec::new(),
+        app_address: None,
+        shared: None,
         waiting_to_load: None,
         questions: HashMap::new(),
         warnings: HashMap::new(),
