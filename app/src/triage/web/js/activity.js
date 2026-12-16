@@ -5,7 +5,8 @@
 import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
-import { messageCard } from "./message.js";
+import { wrapperOpensWindows } from "./links.js";
+import { messageCard, openActivityMessage } from "./message.js";
 import { attempt } from "./shared.js";
 
 /** What the list of an operation's messages says about those that could not be found. */
@@ -37,11 +38,23 @@ function aboutLine(entry) {
  * The control that shows the messages an operation was about, where they are now, and the
  * place for them. They are asked for when the user wants to see them, every time: a message
  * may have been moved on in between.
+ *
+ * Where the wrapper app opens windows, a single message is shown in a window of its own at
+ * once, and has no place in the list. Several messages are listed, and each opens in a window.
  */
 function affectedMessages(entry) {
   const count = entry.messages || 0;
   if (!(count > 0)) return [null, null];
   const what = entry.op === "draft" ? "the draft" : count === 1 ? "the message" : `the ${count} messages`;
+  if (count === 1 && wrapperOpensWindows()) {
+    const show = el("button", {
+      type: "button",
+      class: "link-button entry-show",
+      text: `Show ${what}`,
+      on: { click: () => openActivityMessage(entry.seq) },
+    });
+    return [show, null];
+  }
   const list = el("div", { class: "entry-messages card-list", hidden: true });
   const toggle = el("button", {
     type: "button",

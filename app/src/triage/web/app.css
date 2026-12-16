@@ -92,6 +92,14 @@ p { margin: 0 0 0.6em; }
   .viewer { position: fixed; inset: 0 0 0 auto; width: min(92vw, 640px); box-shadow: -8px 0 24px rgb(0 0 0 / 25%); }
 }
 
+/* A message in a window of its own (message.html): the viewer is all there is. */
+.message-window { display: flex; flex-direction: column; height: 100vh; }
+.message-window .error-bar { margin: 0.9rem 1.1rem 0; }
+.message-window .viewer {
+  position: static; flex: 1; min-height: 0; width: auto; border-left: 0; box-shadow: none;
+}
+.message-window .message-frame { height: 70vh; }
+
 /* ---------- controls ---------- */
 
 button, textarea, input { font: inherit; color: inherit; }

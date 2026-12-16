@@ -11,12 +11,14 @@ from stub_server import WEB_DIR
 
 def test_static_files_have_nothing_inline() -> None:
     """The Content-Security-Policy forbids inline scripts; do not rely on the browser to say so."""
-    html = (WEB_DIR / "index.html").read_text()
-    scripts = re.findall(r"<script\b[^>]*>", html)
-    assert scripts == ['<script type="module" src="js/main.js">']
-    assert not re.search(r"\son[a-z]+\s*=", html), "inline event handler"
-    assert "javascript:" not in html
-    assert not re.search(r"""(?:src|href)=["'](?:https?:)?//""", html), "external resource"
+    for name, entry in (("index.html", "js/main.js"), ("message.html", "js/window.js")):
+        html = (WEB_DIR / name).read_text()
+        scripts = re.findall(r"<script\b[^>]*>", html)
+        assert scripts == [f'<script type="module" src="{entry}">']
+        assert not re.search(r"\son[a-z]+\s*=", html), "inline event handler"
+        assert "javascript:" not in html
+        assert not re.search(r"<style|\sstyle\s*=", html), "inline style"
+        assert not re.search(r"""(?:src|href)=["'](?:https?:)?//""", html), "external resource"
     for script in (WEB_DIR / "js").glob("*.js"):
         source = script.read_text()
         for forbidden in (
@@ -415,6 +417,84 @@ def test_in_the_wrapper_links_in_emails_ask_for_a_window(ui: Session) -> None:
         "please find the figures attached"
     )
     ui.assert_clean()
+
+
+def test_where_the_wrapper_opens_windows_a_message_gets_one_of_its_own(ui: Session) -> None:
+    """The wrapper opens the window that is asked for; here the browser's stands for it."""
+    ui.as_in_the_wrapper(windows=True)
+    page = ui.open("#chat/1")
+
+    # From a card, a reference in an answer and a line that says what was done: all the same.
+    with page.expect_popup() as popup:
+        page.locator(".item-assistant button.handle", has_text="[m1]").click()
+    window = popup.value
+    assert window.url == f"{ui.url}/message.html#message/key-m1"
+    assert window.evaluate("window.opener") is None
+    viewer = window.locator("#viewer")
+    expect(viewer.locator(".viewer-subject")).to_have_text("Budget figures")
+    expect(viewer.locator(".meta")).to_contain_text("Alex Sample <alex@example.com>")
+    expect(viewer.locator(".analysis")).to_contain_text("asks for a reply")
+    expect(viewer.locator(".attachments")).to_contain_text("figures.pdf")
+    expect(viewer.locator(".message-body > .message-text")).to_contain_text(
+        "please find the figures attached"
+    )
+    # The window has its own way of being closed, so the message has no button for it; and
+    # its subject is the name of the page.
+    expect(viewer.get_by_role("button", name="Close message")).to_have_count(0)
+    assert window.title() == "Budget figures"
+    # Links in the message ask the wrapper, as in the main window.
+    link = viewer.locator(".message-text a")
+    expect(link).to_have_text("https://example.com/report")
+    assert link.get_attribute("target") == "_blank"
+    viewer.get_by_role("button", name="Formatted").click()
+    frame = viewer.locator("iframe.message-frame")
+    assert frame.get_attribute("sandbox") == "allow-popups"
+    expect(window.frame_locator("iframe.message-frame").locator("body")).to_contain_text(
+        "please find the figures attached"
+    )
+    # Nothing was shown inside the main page.
+    expect(page.locator("#viewer")).to_be_hidden()
+
+    # The wrapper shows another message in a window that is open by changing its address.
+    window.evaluate("location.hash = '#message/key-m3'")
+    expect(viewer.locator(".viewer-subject")).to_have_text("Lunch on Thursday?")
+    expect(viewer.get_by_role("button", name="Formatted")).to_have_count(0)
+    window.close()
+
+    moved = page.locator(".item-tool", has_text="Moved 1 message to Trash")
+    with page.expect_popup() as popup:
+        moved.get_by_role("button", name="Show the message").click()
+    assert popup.value.url == f"{ui.url}/message.html#message/key-m3"
+    expect(popup.value.locator(".viewer-subject")).to_have_text("Lunch on Thursday?")
+    popup.value.close()
+
+    arrived = page.locator(".item-notice", has_text="New message: Lunch on Thursday?")
+    with page.expect_popup() as popup:
+        arrived.get_by_role("button", name="Show the message").click()
+    expect(popup.value.locator(".viewer-subject")).to_have_text("Lunch on Thursday?")
+    popup.value.close()
+
+    with page.expect_popup() as popup:
+        page.locator(".item-assistant .message-card", has_text="Budget figures").first.click()
+    assert popup.value.url == f"{ui.url}/message.html#message/key-m1"
+    popup.value.close()
+    expect(page.locator("#viewer")).to_be_hidden()
+    assert page.url.endswith("#chat/1")
+    ui.assert_clean()
+
+
+def test_a_window_that_has_no_message_to_show_says_so(ui: Session) -> None:
+    ui.as_in_the_wrapper(windows=True)
+    page = ui.page
+    page.goto(f"{ui.url}/message.html")
+    expect(page.locator("#viewer")).to_have_text("There is no message to show here.")
+    page.goto(f"{ui.url}/message.html#message/")
+    expect(page.locator("#viewer")).to_have_text("There is no message to show here.")
+    # A message that is not there: the backend's answer is shown, and nothing else.
+    page.goto(f"{ui.url}/message.html#message/nothing")
+    expect(page.locator("#error-bar")).to_be_visible()
+    expect(page.locator("#viewer")).to_be_empty()
+    assert ui.policy_violations() == []
 
 
 def test_policy_proposal_can_be_accepted_in_the_chat(ui: Session) -> None:
@@ -927,6 +1007,47 @@ def test_the_messages_of_an_operation_can_be_looked_at(ui: Session) -> None:
     draft = page.locator(".entry", has_text="Wrote a draft reply")
     draft.get_by_role("button", name="Show the draft").click()
     expect(draft.locator(".message-card")).to_contain_text("Lunch on Thursday?")
+    ui.assert_clean()
+
+
+def test_where_the_wrapper_opens_windows_the_message_of_an_operation_gets_one(
+    ui: Session,
+) -> None:
+    ui.as_in_the_wrapper(windows=True)
+    page = ui.open("#activity")
+
+    # One message: the link opens it at once, where it is now, and the list stays as it is.
+    draft = page.locator(".entry", has_text="Wrote a draft reply")
+    with page.expect_popup() as popup:
+        draft.get_by_role("button", name="Show the draft").click()
+    assert popup.value.url == f"{ui.url}/message.html#activity/5"
+    expect(popup.value.locator(".viewer-subject")).to_have_text("Lunch on Thursday?")
+    assert ui.backend.seen("GET", "/api/activity/5/messages") != []
+    expect(draft.locator(".message-card")).to_have_count(0)
+    expect(draft.get_by_role("button", name="Show the draft")).to_be_visible()
+    popup.value.close()
+
+    # One that is gone: the window says so.
+    failed = page.locator(".entry", has_text="Moved 1 message from INBOX to Trash")
+    with page.expect_popup() as popup:
+        failed.get_by_role("button", name="Show the message").click()
+    expect(popup.value.locator("#viewer")).to_have_text(
+        "The message is no longer where this left it: it was moved or deleted since, "
+        "outside this app."
+    )
+    popup.value.close()
+
+    # Several: they are listed as before, and each opens in a window.
+    moved = page.locator(".entry", has_text="Moved 3 messages from INBOX to Archive")
+    moved.get_by_role("button", name="Show the 3 messages").click()
+    cards = moved.locator(".message-card")
+    expect(cards).to_have_count(2)
+    with page.expect_popup() as popup:
+        cards.first.click()
+    assert popup.value.url == f"{ui.url}/message.html#message/key-m1"
+    expect(popup.value.locator(".viewer-subject")).to_have_text("Budget figures")
+    popup.value.close()
+    expect(page.locator("#viewer")).to_be_hidden()
     ui.assert_clean()
 
 

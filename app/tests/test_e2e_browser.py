@@ -147,6 +147,31 @@ def test_the_interface_works_through_the_gateway(relay_url: str) -> None:
         expect(card).to_contain_text("Invoice 2026-117")
         card.click()
         expect(page.locator("#viewer")).to_contain_text("Invoice 2026-117")
+
+        # The same message in a window of its own, as in a wrapper that opens such windows
+        # (the browser's stands for it): another page of the app, which is served because it
+        # comes with the same session, and to which the gateway's policy applies as well.
+        page.context.add_init_script(
+            "Object.defineProperty(window, 'emailTriageWrapper',"
+            " { value: Object.freeze({ opensLinks: true, opensWindows: true }) });"
+        )
+        page.reload()
+        moved = page.locator("#activity-list .entry", has_text="Moved 1 message from INBOX to")
+        with page.expect_popup() as popup:
+            moved.get_by_role("button", name="Show the message").click()
+        window = popup.value
+        window.on(
+            "console",
+            lambda m: problems.append(m.text) if m.type == "error" else None,
+        )
+        assert window.url.startswith(f"{relay_url}/message.html#activity/")
+        expect(window.locator("#viewer .viewer-subject")).to_contain_text("Invoice 2026-117")
+        expect(window.locator("#viewer")).not_to_contain_text("null")
+        served = window.request.get(f"{relay_url}/message.html")
+        assert "default-src 'none'" in served.headers["content-security-policy"]
+        window.close()
+        # Without the session, that page is not served at all.
+        assert browser.new_context().request.get(f"{relay_url}/message.html").status == 401
         page.goto(f"{relay_url}/#coding")
         expect(page.locator("#view-coding")).to_be_visible()
 

@@ -1,9 +1,14 @@
 // Message cards and the message viewer.
+//
+// A message is shown in a window of its own where the wrapper app opens such windows: the
+// page `message.html` (see `window.js`), which the wrapper loads in a window that is confined
+// like the main one. Elsewhere (an ordinary browser, an older wrapper) it is shown in the
+// viewer at the side of the page.
 
 import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
 import { formatAddresses, formatSize, formatTime, shortSender } from "./format.js";
-import { linkify, wrapperOpensLinks } from "./links.js";
+import { linkify, wrapperOpensLinks, wrapperOpensWindows } from "./links.js";
 import { showError } from "./shared.js";
 
 // Prepended to an email's HTML before it is put into its frame. The HTML has been sanitised by
@@ -23,7 +28,7 @@ const LINKS_DEAD = "<style>a, area { pointer-events: none !important; }</style>"
 const LINKS_ASK =
   '<style>a:not([target="_blank"]), area { pointer-events: none !important; }</style>';
 
-/** A compact summary of a message; pressing it opens the viewer. */
+/** A compact summary of a message; pressing it shows the message. */
 export function messageCard(card) {
   const markers = el("span", { class: "markers" });
   if (card.unread) markers.append(el("span", { class: "marker unread", title: "Unread", text: "●" }));
@@ -189,7 +194,11 @@ function attachmentText(key, attachment, item) {
   return button;
 }
 
-function render(message) {
+/**
+ * Fills the viewer with a message. `close` is what the button "Close" does; in a window of
+ * its own the message has no such button, since the window has one.
+ */
+export function render(message, close) {
   const viewer = clear(byId("viewer"));
   const body = el("div", { class: "viewer-body" });
   const show = (view) => {
@@ -212,8 +221,10 @@ function render(message) {
   const parts = [
     el("div", { class: "viewer-head" },
       el("h2", { class: "viewer-subject", text: message.subject || "(no subject)" }),
-      el("button", { type: "button", class: "small", id: "viewer-close", text: "Close",
-        "aria-label": "Close message", on: { click: closeViewer } })),
+      close
+        ? el("button", { type: "button", class: "small", id: "viewer-close", text: "Close",
+            "aria-label": "Close message", on: { click: close } })
+        : null),
     el("div", { class: "meta" },
       metaRow("From", formatAddresses(message.from)),
       metaRow("To", formatAddresses(message.to)),
@@ -230,15 +241,38 @@ function render(message) {
   show("text");
 }
 
-/** Opens the viewer on a message. */
+/**
+ * Asks for a window on the page that shows one message, `message.html`, with `fragment`
+ * saying which. The request is a link that asks for a new window and is followed at once:
+ * the wrapper answers that with a window of its own. (Nothing waits for an answer here: the
+ * page gets no window from its web view, and is not told what the wrapper did.)
+ */
+function openWindow(fragment) {
+  const link = el("a", { href: `message.html#${fragment}`, target: "_blank", rel: "noopener" });
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+/** What `message.html` is asked for: a message by its key, or the message of an operation. */
+export const windowFragment = {
+  message: (key) => `message/${encodeURIComponent(key)}`,
+  activity: (seq) => `activity/${encodeURIComponent(seq)}`,
+};
+
+/** Shows a message: in a window of its own where the wrapper opens one, else in the viewer. */
 export async function openMessage(key) {
+  if (wrapperOpensWindows()) {
+    openWindow(windowFragment.message(key));
+    return;
+  }
   const viewer = byId("viewer");
   viewer.hidden = false;
   document.body.classList.add("viewer-open");
   clear(viewer).append(el("p", { class: "hint", text: "Loading…" }));
   try {
     const message = await api.message(key);
-    render(message);
+    render(message, closeViewer);
     byId("viewer-close").focus();
   } catch (error) {
     closeViewer();
@@ -246,6 +280,17 @@ export async function openMessage(key) {
   }
 }
 
+/**
+ * Shows the one message that an operation in the Activity list was about, where it is now,
+ * in a window of its own. Only where the wrapper opens such windows; the list itself shows
+ * the messages elsewhere. Which message it is, is found out in the window: a window has to
+ * be asked for at the moment of the click.
+ */
+export function openActivityMessage(seq) {
+  openWindow(windowFragment.activity(seq));
+}
+
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !byId("viewer").hidden) closeViewer();
+  // Only the viewer inside the main page is closed this way: it is the one with the button.
+  if (event.key === "Escape" && !byId("viewer").hidden && byId("viewer-close")) closeViewer();
 });

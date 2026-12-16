@@ -1,4 +1,4 @@
-// Links to other sites.
+// Links to other sites, and windows on the app itself.
 //
 // The app never opens one itself. In an ordinary browser, links in emails are dead. The wrapper
 // app announces itself (`emailTriageWrapper`), and there a link is an ordinary one that asks for
@@ -13,6 +13,18 @@
 export function wrapperOpensLinks() {
   const wrapper = globalThis.emailTriageWrapper;
   return Boolean(wrapper && wrapper.opensLinks === true);
+}
+
+/**
+ * Whether this page is shown by a wrapper app that opens a window of its own when a page asks
+ * for a window on an address of the app. That is how a message is shown in a window of its
+ * own (see `message.js`). A wrapper from before that takes such a request for a link that it
+ * cannot open, and tells the user so; an ordinary browser would open a tab. In both, messages
+ * are shown inside the page instead.
+ */
+export function wrapperOpensWindows() {
+  const wrapper = globalThis.emailTriageWrapper;
+  return Boolean(wrapper && wrapper.opensWindows === true);
 }
 
 const MAX_LINKIFIED = 500_000;

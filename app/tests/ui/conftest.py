@@ -20,7 +20,7 @@ CHROMIUM = os.environ.get("TRIAGE_CHROMIUM", "/usr/bin/chromium")
 # Paths that the interface may request from its backend; anything else means that some
 # untrusted text was interpreted as markup.
 STATIC_PREFIXES = ("/js/",)
-STATIC_PATHS = ("/", "/app.css")
+STATIC_PATHS = ("/", "/app.css", "/message.html")
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -40,10 +40,15 @@ def browser() -> Iterator[Browser]:
         chromium.close()
 
 
-# What the wrapper app defines in every page before the page's own scripts run.
+# What the wrapper app defines in every page before the page's own scripts run: one from
+# before it opened windows on the app, and one that does.
 WRAPPER_ANNOUNCEMENT = (
     "Object.defineProperty(window, 'emailTriageWrapper',"
     " { value: Object.freeze({ opensLinks: true }) });"
+)
+WRAPPER_WITH_WINDOWS = (
+    "Object.defineProperty(window, 'emailTriageWrapper',"
+    " { value: Object.freeze({ opensLinks: true, opensWindows: true }) });"
 )
 
 
@@ -61,9 +66,17 @@ class Session:
         self.page.wait_for_selector("#status-body .llm")
         return self.page
 
-    def as_in_the_wrapper(self) -> None:
-        """Makes pages that are opened from now on believe that the wrapper app shows them."""
-        self.page.add_init_script(WRAPPER_ANNOUNCEMENT)
+    def as_in_the_wrapper(self, *, windows: bool = False) -> None:
+        """Makes pages that are opened from now on believe that the wrapper app shows them.
+
+        With `windows`, a wrapper that opens a window of its own when the app asks for one on
+        an address of the app. The windows that the browser opens here stand for those, and
+        are told the same.
+        """
+        if windows:
+            self.page.context.add_init_script(WRAPPER_WITH_WINDOWS)
+        else:
+            self.page.add_init_script(WRAPPER_ANNOUNCEMENT)
 
     def policy_violations(self) -> list[str]:
         return list(self.page.evaluate("window.__violations || []"))

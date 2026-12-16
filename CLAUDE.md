@@ -59,6 +59,14 @@ Uncommitted changes are never deployed.
   `<a target="_blank">` (asking for a new window is the request); the wrapper stops it, shows
   the user the address, and opens it in their browser if they agree. Without the announcement
   (an ordinary browser, or an older wrapper), such links stay dead. See `web/js/links.js`.
+* A wrapper that announces `window.emailTriageWrapper.opensWindows === true` answers a request
+  for a new window on an address of the app (a link with `target="_blank"`, followed at the
+  user's click) with a window of its own that loads that address, confined like the main one
+  and with the same session. That is how a message is shown in a window of its own
+  (`web/message.html`, `web/js/window.js`). The page that asks gets no window object and no
+  answer, and decides nothing but the address. Without the announcement, the app must not
+  ask: an older wrapper tells the user that a link could not be opened. See
+  `openMessage` in `web/js/message.js`.
 
 ## Commands
 

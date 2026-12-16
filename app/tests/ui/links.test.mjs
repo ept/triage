@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { linkify, wrapperOpensLinks } from "../../src/triage/web/js/links.js";
+import { linkify, wrapperOpensLinks, wrapperOpensWindows } from "../../src/triage/web/js/links.js";
 
 const text = (value) => ({ type: "text", text: value });
 const link = (url) => ({ type: "link", url });
@@ -103,6 +103,19 @@ test("only the wrapper's own announcement counts", () => {
     assert.equal(wrapperOpensLinks(), false);
   }
   globalThis.emailTriageWrapper = { opensLinks: true };
+  assert.equal(wrapperOpensLinks(), true);
+  delete globalThis.emailTriageWrapper;
+});
+
+test("a wrapper that opens links does not thereby open windows on the app", () => {
+  assert.equal(wrapperOpensWindows(), false);
+  // A wrapper from before it opened windows, and things that are not its announcement.
+  for (const value of [true, {}, { opensLinks: true }, { opensWindows: "yes" }, { opensWindows: 1 }]) {
+    globalThis.emailTriageWrapper = value;
+    assert.equal(wrapperOpensWindows(), false);
+  }
+  globalThis.emailTriageWrapper = { opensLinks: true, opensWindows: true };
+  assert.equal(wrapperOpensWindows(), true);
   assert.equal(wrapperOpensLinks(), true);
   delete globalThis.emailTriageWrapper;
 });

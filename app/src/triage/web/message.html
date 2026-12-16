@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Message</title>
+  <!-- An empty icon, so that the browser does not ask the server for one. -->
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="js/window.js"></script>
+</head>
+<!-- One message in a window of its own. Which one, the fragment of the address says. -->
+<body class="message-window">
+  <div id="error-bar" class="error-bar" role="alert" hidden>
+    <span id="error-text"></span>
+  </div>
+  <main id="viewer" class="viewer" aria-label="Message"></main>
+</body>
+</html>
