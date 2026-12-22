@@ -1608,3 +1608,30 @@ def test_a_message_that_was_being_dealt_with_when_the_app_stopped_is_noted(setup
         setup.agent.carry_out_policy(other.key, arrived=False)
     assert setup.store.policy_state(other.key) == "pending"
     assert len(setup.store.policy_notes()) == 1
+
+
+def test_a_rule_that_asks_for_a_reply_is_not_one_that_says_to_leave_the_message_alone(
+    setup: Setup,
+) -> None:
+    """In the eighth round on the Mac the user's model said of a student's request, once in
+    four runs, both that the rule says to leave the message alone and that the policy asks
+    for a reply. The tools were withheld, no reply was drafted, and no line said so."""
+    setup.policy.save("Reply to students who ask for an internship.\n", author="user")
+    model = Model(setup, "Replied.")
+
+    def reply(messages: list[dict[str, Any]]) -> Reply:
+        handle = re.search(r"\[(m\d+)\]", messages[1]["content"]).group(1)  # type: ignore[union-attr]
+        if messages[-1]["role"] == "tool":
+            return "Drafted."
+        return Call("draft_reply", {"id": handle, "body": "I cannot take interns. Robin"})
+
+    model.one = reply  # type: ignore[method-assign]
+    setup.scripted.rule = lambda request: {
+        "applies": "Summer internship" in request["messages"][1]["content"],
+        "rule": "Reply to students who ask for an internship.",
+        "leave": True,
+        "reply": True,
+    }
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 1, left 7 alone"
+    assert len(setup.fake.folder("work", "Drafts").messages) == 1

@@ -3090,7 +3090,11 @@ class _Context:
         rule = answer.get("rule")
         if not isinstance(rule, str) or not rule.strip():
             return None
-        return _Rule(leave=answer.get("leave") is True, reply=answer.get("reply") is True)
+        reply = answer.get("reply") is True
+        # A rule that asks for a reply does not say to leave the message alone. The user's
+        # model said both at once about a student's request, once in four runs: the tools
+        # were then withheld, no reply was drafted, and nothing said so.
+        return _Rule(leave=answer.get("leave") is True and not reply, reply=reply)
 
     # -- policy and app changes
 
