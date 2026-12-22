@@ -93,6 +93,7 @@ def test_health_status_and_static_files(setup: Setup) -> None:
     }
     assert status["sync"]["state"] == "idle"
     assert status["sync"]["messages_done"] == 2
+    assert status["reading"] == {"done": 0, "total": 0, "step": None, "waiting": None}
     assert {"account": "work", "folder": "INBOX", "total": 2, "unread": 2} in status["counts"]
     assert status["pending_change_requests"] == 0
     assert status["notices"] == []
@@ -913,6 +914,89 @@ def test_background_threads_sync_and_analyse(tmp_path: Path, fake: FakeGateway) 
         analysis = env.app.store.get_analysis(found[0].key)
         assert analysis is not None
         assert analysis.result["needs_reply"] is True
+    finally:
+        env.app.close()
+
+
+IDLE = {"done": 0, "total": 0, "step": None, "waiting": None}
+
+
+def test_the_status_says_how_far_the_model_has_got_with_new_mail(setup: Setup) -> None:
+    setup.http.put("/api/policy", json={"text": "Move invoices to the archive."})
+    setup.http.put("/api/settings", json={"apply_policy_automatically": True})
+    seen: list[dict[str, Any]] = []
+
+    def reading() -> dict[str, Any]:
+        found: dict[str, Any] = setup.http.get("/api/status").json()["reading"]
+        return found
+
+    def answer(request: dict[str, Any]) -> str:
+        seen.append(reading())
+        described = "summary" in str(request.get("response_format"))
+        return (
+            '{"summary": "A message.", "category": "work", "needs_reply": false, '
+            '"urgency": "normal", "deadline": null}'
+            if described
+            else "Nothing is to be done to it."
+        )
+
+    def rule(request: dict[str, Any]) -> dict[str, Any]:
+        seen.append(reading())
+        return {"applies": True, "rule": "(a rule of the policy)"}
+
+    setup.scripted.default = answer
+    setup.scripted.rule = rule
+    assert reading() == IDLE
+    assert setup.app.read_new_mail() == 2
+    # Each message is read, and then the policy is applied to it, before the next is read.
+    first = {"done": 0, "total": 2, "waiting": None}
+    second = {"done": 1, "total": 2, "waiting": None}
+    assert seen == [
+        first | {"step": "reading"},
+        first | {"step": "policy"},
+        first | {"step": "policy"},
+        second | {"step": "reading"},
+        second | {"step": "policy"},
+        second | {"step": "policy"},
+    ]
+    assert reading() == IDLE
+    assert setup.app.read_new_mail() == 0
+    assert reading() == IDLE
+
+    # While the assistant is busy with something else, nothing is read, and the status says so.
+    setup.deliver(sender=ALEX, subject="Another", text="One more.\n")
+    setup.deliver(sender=ALEX, subject="And another", text="And one more.\n")
+    setup.app.sync.sync_all()
+    setup.app.reading.counted(setup.app.analyser.pending())
+    asked = len(setup.scripted.requests)
+    with setup.app._agent_lock:
+        assert setup.app.read_new_mail() is None
+        assert reading() == {"done": 0, "total": 2, "step": None, "waiting": "assistant"}
+    assert len(setup.scripted.requests) == asked
+    # And then it goes on, counting from where it was.
+    seen.clear()
+    assert setup.app.read_new_mail() == 2
+    assert [s["done"] for s in seen] == [0, 0, 0, 1, 1, 1]
+    assert reading() == IDLE
+
+
+def test_the_status_says_that_mail_waits_for_a_model_that_is_not_there(
+    tmp_path: Path, fake: FakeGateway
+) -> None:
+    env = Setup(tmp_path, fake)
+    env.scripted.loading = True
+    env.deliver(sender=ALEX, subject="Question", text="Can you send the report?\n")
+    env.deliver(sender=KIM, subject="Another question", text="And the slides?\n")
+    env.app.start()
+    try:
+        pause = threading.Event()
+        for _ in range(100):
+            reading = env.http.get("/api/status").json()["reading"]
+            if reading == {"done": 0, "total": 2, "step": None, "waiting": "model"}:
+                break
+            pause.wait(0.1)
+        else:
+            pytest.fail(f"the status does not say that two messages wait for the model: {reading}")
     finally:
         env.app.close()
 

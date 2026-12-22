@@ -491,6 +491,16 @@ and not older than two days. So mail that was already there when you ticked the 
 that you have read elsewhere before the app saw it, and mail that arrived before you wrote or
 changed a rule, are all left as they are.
 
+This happens right after the model has read the message, which it does once with every
+message that arrives, for the search and the summaries. While it goes on, the status area at
+the bottom left says so, below the line about the local model: "Reading a new message…" for
+one message, "Reading mail: 3 of 12" with a bar for several, and "Applying your policy…"
+while that is what the model is doing; a message counts when both are done. "Once" is meant
+literally: the app keeps no record of its own of the messages that the policy was applied to.
+If the model's server stops while a message is being dealt with, or the assistant is busy
+with something else for more than five minutes, that message is not tried again, and the
+button below is the way to have it dealt with.
+
 *When you ask for it*: the button "Apply to the inbox now" in the Policy view goes through the
 mail that is in your inbox, read or not, the newest first, and puts each message before the
 model with the policy as it is saved. This is what to do after changing the policy. It looks

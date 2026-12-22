@@ -106,7 +106,7 @@ cd app && uv run python -m triage.testing.demo --port 8765
 | `attachments.py`           | What an attached file says, as text (PDF, Office and OpenDocument files, text, HTML, attached messages). Each file is read in a process of its own that limits itself first; only text comes back. The file itself is never sent to the interface |
 | `later.py`                 | What the assistant has arranged to do to a message once something has happened (the draft sent or deleted, a reply sent, days passed). The model only arranges; the app carries it out after a sync, without a model |
 | `reply.py`, `reply_report.py` | The layout of a drafted reply (new text above the quoted original, as Apple Mail writes it), learnt in part from the user's sent mail; and a report on that sent mail that must never print anything of a message except structure |
-| `analysis.py`              | Background analysis of each new message |
+| `analysis.py`              | Background analysis of each new message, and the count of how far the model has got with it (`Progress`), which the status area shows as a bar; the policy is applied to a message that has just arrived right after it was read, before the next one (`App.read_new_mail`) |
 | `policy.py`, `settings.py`, `chats.py`, `activity.py` | Policy (Git-versioned), settings, conversations, operation log and undo |
 | `server.py`                | HTTP API, static files, background threads |
 | `web/`                     | The web interface: plain ES modules and CSS, no build step |

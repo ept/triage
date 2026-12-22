@@ -1051,6 +1051,64 @@ def test_where_the_wrapper_opens_windows_the_message_of_an_operation_gets_one(
     ui.assert_clean()
 
 
+def test_the_status_shows_how_far_the_model_has_got_with_new_mail(ui: Session) -> None:
+    ui.backend.reading.update(done=3, total=12, step="reading")
+    page = ui.open("#chat")
+    status = page.locator("#status-body")
+    reading = page.locator("#status-body .reading")
+    bar = page.locator("#reading-progress")
+    expect(reading).to_contain_text("Reading mail: 3 of 12")
+    expect(bar).to_be_visible()
+    assert bar.evaluate("bar => [bar.value, bar.max]") == [3, 12]
+    expect(bar).to_have_attribute("aria-label", "Progress of the local model reading mail")
+    expect(reading).not_to_contain_text("policy")
+    # It comes below the line about the model, whose work it is.
+    assert status.evaluate(
+        "body => [...body.children].map((child) => child.className.split(' ')[0])"
+    ) == ["plain-list", "sync", "llm", "reading"]
+
+    # While there is something to read, the status is asked more often than otherwise.
+    ui.backend.reading.update(done=4, step="policy")
+    expect(reading).to_contain_text("Reading mail: 4 of 12", timeout=3500)
+    expect(reading).to_contain_text("Applying your policy…")
+
+    # What it waits for is said in place of what it was doing.
+    ui.backend.reading.update(step=None, waiting="assistant")
+    expect(reading).to_contain_text("Waiting until the assistant is free", timeout=3500)
+    expect(reading).to_contain_text("Reading mail: 4 of 12")
+    expect(reading).not_to_contain_text("Applying")
+    ui.backend.reading.update(waiting="model")
+    expect(reading).to_contain_text("Waiting for the local model", timeout=3500)
+
+    # A single message is nothing to measure: no bar, and what is being done to it.
+    ui.backend.reading.update(done=0, total=1, step="reading", waiting=None)
+    expect(reading).to_have_text("Reading a new message…", timeout=3500)
+    expect(bar).to_have_count(0)
+    ui.backend.reading.update(step="policy")
+    expect(reading).to_have_text("Applying your policy to a new message…", timeout=3500)
+    ui.backend.reading.update(step=None, waiting="model")
+    expect(reading).to_have_text("A new message to readWaiting for the local model", timeout=3500)
+
+    # Nothing left: nothing is said.
+    ui.backend.reading.update(done=0, total=0, step=None, waiting=None)
+    expect(reading).to_be_empty(timeout=3500)
+    ui.assert_clean()
+
+
+def test_a_status_that_says_nonsense_about_reading_shows_none_of_it(ui: Session) -> None:
+    ui.backend.reading.update(done="7<b>", total=20, step="<img src=x>", waiting="constructor")
+    page = ui.open("#chat")
+    reading = page.locator("#status-body .reading")
+    expect(reading).to_have_text("Reading mail: 0 of 20")
+    assert page.locator("#reading-progress").evaluate("bar => [bar.value, bar.max]") == [0, 20]
+    # More done than there is, or a total that is no number.
+    ui.backend.reading.update(done=99, total=20, step=None, waiting=None)
+    expect(reading).to_have_text("Reading mail: 20 of 20", timeout=3500)
+    ui.backend.reading.update(done=1, total="many")
+    expect(reading).to_be_empty(timeout=3500)
+    ui.assert_clean()
+
+
 def test_a_model_that_is_still_loading_is_not_reported_as_a_failure(ui: Session) -> None:
     ui.backend.llm.update(available=False, loading=True, model=None)
     page = ui.open("#chat")

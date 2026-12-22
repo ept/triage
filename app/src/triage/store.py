@@ -29,7 +29,7 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1336,6 +1336,32 @@ class Store:
             (*parameters, max(0, limit)),
         )
         return [_summary(row) for row in rows]
+
+    def count_unanalysed(
+        self, analyser: str, *, since: datetime, skipped_roles: Collection[str] = ()
+    ) -> int:
+        """How many messages have no result from this analyser and are due one.
+
+        Counted as :meth:`unanalysed` lists them (a message in several folders once), without
+        those that are older than ``since`` or in a folder with one of ``skipped_roles``,
+        which get no result but a mark that they were passed over.
+        """
+        roles = sorted(skipped_roles)
+        row = (
+            self._index()
+            .execute(
+                "SELECT count(*) FROM (SELECT 1 FROM messages m "  # noqa: S608
+                "JOIN folders f ON f.id = m.folder_id "
+                "LEFT JOIN analysis a "
+                "ON a.account = f.account AND a.content_hash = m.content_hash "
+                "WHERE (a.content_hash IS NULL OR a.analyser != ?) AND m.timestamp >= ? "
+                f"AND coalesce(f.role, '') NOT IN ({', '.join('?' * len(roles))}) "
+                "GROUP BY f.account, m.content_hash)",
+                (analyser, _epoch(since), *roles),
+            )
+            .fetchone()
+        )
+        return int(row[0])
 
     # -- housekeeping --------------------------------------------------------------------
 

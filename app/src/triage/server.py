@@ -31,7 +31,7 @@ from starlette.staticfiles import StaticFiles
 
 from triage import activity, older
 from triage.agent import AUTOMATIC_TITLE, Agent
-from triage.analysis import Analyser
+from triage.analysis import Analyser, Progress
 from triage.attachments import AttachmentTexts, kind_of
 from triage.chats import ChatStore, Item, decode_key, encode_key, message_card
 from triage.gateway import GatewayClient, GatewayError, LogEntry, NotFoundError
@@ -164,6 +164,8 @@ class App:
         self.settings = SettingsStore(config_dir)
         self.sync = SyncEngine(self.gateway, self.store)
         self.analyser = Analyser(self.llm, self.store, user_name=self._user_name)
+        #: How far the model has got with the mail that it has not read yet.
+        self.reading = Progress()
         self._sync_wanted = threading.Event()
         self.agent = Agent(
             llm=self.llm,
@@ -248,19 +250,14 @@ class App:
 
     def _analysis_loop(self) -> None:
         while not self._stopping.wait(2):
-            if self._agent_lock.locked():
-                continue  # the user's question comes first
-            fresh: list[MessageSummary] = []
             try:
-                done = self.analyser.run_pending(
-                    limit=5, should_stop=self._agent_lock.locked, on_analysed=fresh.append
-                )
-                for summary in fresh:
-                    self.apply_policy_to(summary)
+                done = self.read_new_mail()
             except LlmLoadingError:
+                self.reading.waiting("model")
                 self._stopping.wait(5)
                 continue
             except LlmError:
+                self.reading.waiting("model")
                 self._stopping.wait(30)
                 continue
             except Exception:
@@ -269,6 +266,25 @@ class App:
                 continue
             if done == 0:
                 self._stopping.wait(20)
+
+    def read_new_mail(self) -> int | None:
+        """Have the model describe a few of the messages that it has not read yet, and apply
+        the policy to each that has just arrived, before the next one is read.
+
+        Returns how many messages were dealt with, or None if the assistant is busy. How far
+        this has got is kept in ``self.reading``, for the status. Raises :class:`LlmError` if
+        the model is not there.
+        """
+        if self._agent_lock.locked():
+            self.reading.waiting("assistant")
+            return None  # the user's question comes first
+        self.reading.counted(self.analyser.pending())
+        return self.analyser.run_pending(
+            limit=5,
+            should_stop=self._agent_lock.locked,
+            on_analysed=self.apply_policy_to,
+            progress=self.reading,
+        )
 
     def apply_policy_to(self, summary: MessageSummary) -> bool:
         """Apply the policy to a message that has just arrived, if the user wants that.
@@ -284,9 +300,12 @@ class App:
         if folder is None or folder.role != "inbox" or summary.seen or not recent:
             return False
         # The user's own questions come first; wait for the assistant to be free.
-        if not self._agent_lock.acquire(timeout=300):
-            return False
+        if not self._agent_lock.acquire(blocking=False):
+            self.reading.waiting("assistant")
+            if not self._agent_lock.acquire(timeout=300):
+                return False
         try:
+            self.reading.applying_policy()
             return self.agent.apply_policy(key)
         finally:
             self._agent_lock.release()
@@ -517,6 +536,8 @@ class App:
                 "accounts": self._accounts(),
                 "sync": _sync_json(self.sync.progress.snapshot()),
                 "llm": self._llm_status(),
+                # What the model has yet to read of the mail, and to apply the policy to.
+                "reading": self.reading.snapshot(),
                 "counts": [
                     {"account": c.account, "folder": c.folder, "total": c.total, "unread": c.unread}
                     for c in self.store.counts()

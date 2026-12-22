@@ -97,6 +97,8 @@ class StubBackend:
         self.sync_running = False
         # A check for mail that has nothing to fetch (yet), as most are.
         self.sync_checking = False
+        #: What the status says of the model reading mail.
+        self.reading: dict[str, Any] = {"done": 0, "total": 0, "step": None, "waiting": None}
         self.llm: dict[str, Any] = {
             "available": True, "loading": False, "model": t("stub-model"), "error": None,
         }  # fmt: skip
@@ -397,6 +399,7 @@ class StubBackend:
             ],
             "sync": sync,
             "llm": dict(self.llm),
+            "reading": dict(self.reading),
             "counts": [
                 {"account": "work", "folder": "INBOX", "total": 240, "unread": 12},
                 {"account": "work", "folder": "Archive", "total": 31, "unread": 0},

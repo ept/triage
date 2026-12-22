@@ -7,7 +7,7 @@ import pytest
 
 from triage import activity
 from triage.activity import Place
-from triage.analysis import ANALYSER, Analyser, validate
+from triage.analysis import ANALYSER, Analyser, Progress, validate
 from triage.gateway import GatewayClient, LogEntry
 from triage.llm import LlmClient, LlmUnavailableError
 from triage.store import Store
@@ -347,6 +347,100 @@ def test_pending_messages_are_analysed_once(
     email = request["messages"][1]["content"]
     assert email.count("</email>") == 1
     assert request["response_format"]["type"] == "json_schema"
+
+
+DESCRIBED = (
+    '{"summary": "A message.", "category": "work", "needs_reply": false, '
+    '"urgency": "normal", "deadline": null}'
+)
+
+
+def test_what_the_model_has_left_to_read_is_counted_message_by_message(
+    fake: FakeGateway, client: GatewayClient, store: Store
+) -> None:
+    deliver(fake, "INBOX", "First", "One")
+    deliver(fake, "INBOX", "Second", "Two")
+    deliver(fake, "INBOX", "Third", "Three")
+    # Not to be read, so not to be counted: too old, and the user's own.
+    deliver(fake, "INBOX", "Ancient", "Old news", age_days=400)
+    deliver(fake, "Sent", "My own mail", "Sent by me", age_days=2)
+    SyncEngine(client, store, clock=lambda: NOW).sync_all()
+
+    progress = Progress()
+    seen: list[dict[str, object]] = []
+
+    def answer(request: dict[str, object]) -> str:
+        seen.append(progress.snapshot())
+        return DESCRIBED
+
+    fake.llm_handler = ScriptedLlm(default=answer).handler
+    llm = LlmClient("http://gateway.test", transport=fake.transport())
+    analyser = Analyser(llm, store, clock=lambda: NOW)
+    assert analyser.pending() == 3
+    assert progress.snapshot() == {"done": 0, "total": 0, "step": None, "waiting": None}
+    progress.counted(analyser.pending())
+
+    def apply_policy(summary: object) -> None:
+        # What is done to a message after it was read belongs to the same message.
+        progress.applying_policy()
+        seen.append(progress.snapshot())
+
+    assert analyser.run_pending(limit=2, on_analysed=apply_policy, progress=progress) == 2
+    assert seen == [
+        {"done": 0, "total": 3, "step": "reading", "waiting": None},
+        {"done": 0, "total": 3, "step": "policy", "waiting": None},
+        {"done": 1, "total": 3, "step": "reading", "waiting": None},
+        {"done": 1, "total": 3, "step": "policy", "waiting": None},
+    ]
+    assert progress.snapshot() == {"done": 2, "total": 3, "step": None, "waiting": None}
+    assert analyser.pending() == 1
+
+    # The next round counts again, and goes on where the last one stopped.
+    progress.counted(analyser.pending())
+    assert analyser.run_pending(progress=progress) == 3, "with the two that are passed over"
+    assert seen[-1] == {"done": 2, "total": 3, "step": "reading", "waiting": None}
+    # Nothing is left: the next stretch of work starts from nothing.
+    assert progress.snapshot() == {"done": 0, "total": 0, "step": None, "waiting": None}
+    assert analyser.pending() == 0
+
+
+def test_progress_with_reading_says_what_it_waits_for_and_survives_a_failure(
+    fake: FakeGateway, client: GatewayClient, store: Store
+) -> None:
+    progress = Progress()
+    progress.counted(4)
+    progress.waiting("model")
+    assert progress.snapshot() == {"done": 0, "total": 4, "step": None, "waiting": "model"}
+    # The next round asks the model again, and then it is not waiting.
+    progress.counted(4)
+    progress.reading()
+    assert progress.snapshot() == {"done": 0, "total": 4, "step": "reading", "waiting": None}
+    progress.dealt_with()
+    progress.waiting("assistant")
+    assert progress.snapshot() == {"done": 1, "total": 4, "step": None, "waiting": "assistant"}
+
+    # A message that came after the count is one more, not one beyond the total.
+    late = Progress()
+    late.reading()
+    assert late.snapshot() == {"done": 0, "total": 1, "step": "reading", "waiting": None}
+
+    # A message is done with even if what followed its reading failed.
+    deliver(fake, "INBOX", "First", "One")
+    deliver(fake, "INBOX", "Second", "Two")
+    SyncEngine(client, store, clock=lambda: NOW).sync_all()
+    fake.llm_handler = ScriptedLlm(default=DESCRIBED).handler
+    llm = LlmClient("http://gateway.test", transport=fake.transport())
+    analyser = Analyser(llm, store, clock=lambda: NOW)
+    failing = Progress()
+    failing.counted(analyser.pending())
+
+    def fail(summary: object) -> None:
+        raise LlmUnavailableError("gone")
+
+    with pytest.raises(LlmUnavailableError):
+        analyser.run_pending(on_analysed=fail, progress=failing)
+    assert failing.snapshot() == {"done": 1, "total": 2, "step": None, "waiting": None}
+    assert analyser.pending() == 1, "the other message has not been read, and is not lost"
 
 
 def test_analysis_stops_when_the_model_is_unavailable(
