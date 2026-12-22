@@ -200,7 +200,7 @@ button.danger:hover:not(:disabled) { background: var(--danger-bg); border-color:
 .status progress::-webkit-progress-value { background: var(--muted); }
 .status progress::-moz-progress-bar { background: var(--muted); }
 .llm { margin-top: 0.4rem; }
-.reading:not(:empty) { margin-top: 0.3rem; }
+.work:not(:empty) { margin-top: 0.3rem; }
 .dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 50%; margin-right: 0.4rem; }
 .dot.ok { background: #3f9d5d; }
 .dot.bad { background: var(--danger); }

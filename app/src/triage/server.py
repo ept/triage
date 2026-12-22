@@ -31,14 +31,15 @@ from starlette.staticfiles import StaticFiles
 
 from triage import activity, older
 from triage.agent import AUTOMATIC_TITLE, Agent
-from triage.analysis import Analyser, Progress
+from triage.analysis import Analyser
 from triage.attachments import AttachmentTexts, kind_of
 from triage.chats import ChatStore, Item, decode_key, encode_key, message_card
 from triage.gateway import GatewayClient, GatewayError, LogEntry, NotFoundError
 from triage.later import LaterStore
-from triage.llm import LlmClient, LlmError, LlmLoadingError
+from triage.llm import LlmClient, LlmError, LlmLoadingError, LlmUnavailableError
 from triage.mime import attachment_content, split_quoted
 from triage.policy import PolicyError, PolicyStore
+from triage.progress import Progress
 from triage.settings import SettingsStore
 from triage.store import MessageKey, MessageSummary, Store, StoreError
 from triage.sync import SyncEngine, SyncSnapshot
@@ -52,6 +53,8 @@ AUTOMATIC_MAX_AGE = timedelta(days=2)
 MAX_CHAT_TEXT = 20_000
 #: The activity view shows this many operations, the latest ones.
 ACTIVITY_SHOWN = 500
+#: How many notes about what went wrong with the policy the activity view shows.
+POLICY_NOTES_SHOWN = 50
 #: How many messages that the local copy lacks are fetched from the mail server at most
 #: when the list of operations is asked for, so that the list can say what they were.
 ACTIVITY_FETCHED = 20
@@ -251,64 +254,112 @@ class App:
     def _analysis_loop(self) -> None:
         while not self._stopping.wait(2):
             try:
-                done = self.read_new_mail()
+                done = self.work_on_new_mail()
             except LlmLoadingError:
-                self.reading.waiting("model")
+                self._waiting_for_model()
                 self._stopping.wait(5)
                 continue
             except LlmError:
-                self.reading.waiting("model")
+                self._waiting_for_model()
                 self._stopping.wait(30)
                 continue
             except Exception:
-                logger.exception("analysis failed")
+                logger.exception("the work on new mail failed")
                 self._stopping.wait(60)
                 continue
             if done == 0:
                 self._stopping.wait(20)
 
-    def read_new_mail(self) -> int | None:
-        """Have the model describe a few of the messages that it has not read yet, and apply
-        the policy to each that has just arrived, before the next one is read.
+    def _waiting_for_model(self) -> None:
+        self.reading.waiting("model")
+        self.agent.policy_progress.waiting("model")
+
+    def work_on_new_mail(self) -> int | None:
+        """One round of what the model does with mail by itself: apply the policy to a few of
+        the messages that it is still to be applied to, and describe a few of the messages
+        that it has not read yet.
 
         Returns how many messages were dealt with, or None if the assistant is busy. How far
-        this has got is kept in ``self.reading``, for the status. Raises :class:`LlmError` if
-        the model is not there.
+        the two have got is kept for the status. Raises :class:`LlmError` if the model is
+        not there.
         """
         if self._agent_lock.locked():
+            # The user's question comes first.
             self.reading.waiting("assistant")
-            return None  # the user's question comes first
+            if not self.agent.policy_in_hand:
+                # What has arrived meanwhile is counted all the same, so that the user
+                # sees that it waits. (If the assistant is applying the policy for the
+                # user, the count is its own.)
+                self._note_arrivals()
+                self.agent.policy_counted()
+                self.agent.policy_progress.waiting("assistant")
+            return None
         self.reading.counted(self.analyser.pending())
-        return self.analyser.run_pending(
-            limit=5,
-            should_stop=self._agent_lock.locked,
-            on_analysed=self.apply_policy_to,
-            progress=self.reading,
+        done = self.apply_pending_policy()
+        return done + self.analyser.run_pending(
+            limit=5, should_stop=self._agent_lock.locked, progress=self.reading
         )
 
-    def apply_policy_to(self, summary: MessageSummary) -> bool:
-        """Apply the policy to a message that has just arrived, if the user wants that.
+    def _note_arrivals(self) -> bool:
+        """Mark the inbox messages that have no mark yet. Returns whether the user wants
+        the policy applied to new mail."""
+        automatic = self.settings.get().apply_policy_automatically
+        self.store.policy_note_arrivals(
+            apply=automatic, since=datetime.now(UTC) - AUTOMATIC_MAX_AGE
+        )
+        return automatic
 
-        Only unread mail that reached the inbox recently is considered, so that switching the
-        setting on does not set the model loose on everything that is already there.
+    def apply_pending_policy(self, limit: int = 5) -> int:
+        """Apply the policy to messages that it is still to be applied to, the newest first.
+
+        Those are the messages that have newly arrived, if the user wants the policy applied
+        to new mail (see ``Store.policy_note_arrivals``), and the messages that the user
+        asked for with "Apply to the inbox now" and that were not reached before the app
+        stopped. Each has a mark in the cache, so this goes on after a restart where it
+        was. A message is tried once: what goes wrong is noted for the Activity view.
+
+        Returns how many messages were dealt with. Raises :class:`LlmUnavailableError` if
+        the model is not there; the message that it was asked about then waits.
         """
-        if not self.settings.get().apply_policy_automatically:
-            return False
-        key = summary.key
-        folder = self.store.folder(key.account, key.folder)
-        recent = summary.internal_date >= datetime.now(UTC) - AUTOMATIC_MAX_AGE
-        if folder is None or folder.role != "inbox" or summary.seen or not recent:
-            return False
-        # The user's own questions come first; wait for the assistant to be free.
-        if not self._agent_lock.acquire(blocking=False):
-            self.reading.waiting("assistant")
-            if not self._agent_lock.acquire(timeout=300):
-                return False
-        try:
-            self.reading.applying_policy()
-            return self.agent.apply_policy(key)
-        finally:
-            self._agent_lock.release()
+        automatic = self._note_arrivals()
+        agent = self.agent
+        if self.store.policy_interrupted() and self._agent_lock.acquire(blocking=False):
+            # Nothing is being dealt with now, so these are left from before.
+            try:
+                agent.policy_interrupted()
+            finally:
+                self._agent_lock.release()
+        agent.policy_counted()
+        done = 0
+        for mark in self.store.policy_pending(limit):
+            if self._stopping.is_set():
+                break
+            if mark.asked == "arrival" and not (automatic and mark.in_inbox):
+                # The user has switched it off since, or has moved the message away.
+                self.store.policy_finish(mark.account, mark.content_hash, "passed")
+                agent.policy_counted()
+                continue
+            # The user's own questions come first; wait for the assistant to be free.
+            if not self._agent_lock.acquire(blocking=False):
+                agent.policy_progress.waiting("assistant")
+                if not self._agent_lock.acquire(timeout=300):
+                    break
+            try:
+                agent.carry_out_policy(mark.message.key, arrived=mark.asked == "arrival")
+            except LlmUnavailableError:
+                raise
+            except Exception:
+                # Once, like everything else that goes wrong with a message.
+                logger.exception("applying the policy to a message failed")
+                agent.policy_settled(
+                    mark.message,
+                    mark.content_hash,
+                    ["Something went wrong inside the app while this message was dealt with"],
+                )
+            finally:
+                self._agent_lock.release()
+            done += 1
+        return done
 
     def _events_loop(self) -> None:
         seq = 0
@@ -536,8 +587,10 @@ class App:
                 "accounts": self._accounts(),
                 "sync": _sync_json(self.sync.progress.snapshot()),
                 "llm": self._llm_status(),
-                # What the model has yet to read of the mail, and to apply the policy to.
+                # How far the model has got with the mail that it has not read yet, and
+                # with the messages that the policy is still to be applied to.
                 "reading": self.reading.snapshot(),
+                "policy": self.agent.policy_progress.snapshot(),
                 "counts": [
                     {"account": c.account, "folder": c.folder, "total": c.total, "unread": c.unread}
                     for c in self.store.counts()
@@ -915,11 +968,48 @@ class App:
                 }
             )
         entries.reverse()
+        entries = self._with_policy_notes(entries)
         # ``more``: as many messages were fetched as may be at a time, and there may be
         # others that the list cannot name yet. Asked again, it fetches the next ones.
         return JSONResponse(
             {"entries": entries, "last_seq": log[-1].seq if log else 0, "more": fetch <= 0}
         )
+
+    def _with_policy_notes(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The entries of the activity view, with what went wrong when the policy was
+        applied to a message put among them by time.
+
+        Those are the app's own notes: the record of what was done to the mailboxes is the
+        gateway's, and has nothing about what was not done. They have no number (``seq``)
+        and cannot be undone; ``note`` tells them apart, and ``key`` says where the message
+        is now, if the cache has it.
+        """
+        notes = []
+        for note in self.store.policy_notes()[-POLICY_NOTES_SHOWN:]:
+            found = self.store.find_content(note.account, note.content_hash)
+            notes.append(
+                {
+                    "seq": None,
+                    "note": note.id,
+                    "time": note.time.isoformat(),
+                    "account": note.account,
+                    "op": "policy",
+                    "summary": "Applying your policy to a message",
+                    "messages": 1 if found is not None else 0,
+                    "about": {"from": note.sender, "subject": note.subject},
+                    "key": None if found is None else encode_key(found.key),
+                    "undoable": False,
+                    "undone": False,
+                    "error": note.text,
+                }
+            )
+        if not notes:
+            return entries
+        # Both lists are in the order of time already; the sort keeps that where times are
+        # equal, and an operation comes before the note about the message that it left.
+        merged = entries + notes
+        merged.sort(key=lambda entry: datetime.fromisoformat(entry["time"]))
+        return merged
 
     def activity_messages(self, request: Request) -> Response:
         """The messages that an operation was about, where they are now.

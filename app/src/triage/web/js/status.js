@@ -8,8 +8,8 @@ import { attempt } from "./shared.js";
 
 const IDLE_INTERVAL = 5000;
 const SYNCING_INTERVAL = 1000;
-// While the local model is going through mail that it has not read yet. A message takes it
-// several seconds at least.
+// While the local model is going through mail that it has not read yet, or applying the
+// policy. A message takes it several seconds at least.
 const READING_INTERVAL = 2000;
 // While the local model is not there (loading, or not reachable yet), so that it is seen to
 // be ready soon after it is.
@@ -130,35 +130,45 @@ const WAITING_FOR = {
   assistant: "Waiting until the assistant is free",
 };
 
-/**
- * How far the local model has got with the mail that it has not read yet. Each message is
- * described by it once, and the policy is applied to one that has just arrived in the inbox,
- * if the user has switched that on: a message counts when both are done.
- */
-function readingView(reading) {
-  const view = el("div", { class: "reading" });
-  const total = Math.max(Number(reading?.total) || 0, 0);
+// The two things that the local model does with mail by itself, each counted on its own.
+// It describes every message once, for the search and the summaries ("reading"). And the
+// policy is applied to each message that has newly arrived, if the user has switched that
+// on, and to each message of the inbox after "Apply to the inbox now" ("policy").
+const WORK = {
+  reading: {
+    many: "Reading mail",
+    one: "Reading a new message…",
+    waiting: "A new message to read",
+    label: "Progress of the local model reading mail",
+  },
+  policy: {
+    many: "Applying your policy",
+    one: "Applying your policy to a message…",
+    waiting: "A message to apply your policy to",
+    label: "Progress of applying your policy",
+  },
+};
+
+/** How far one of these has got: a line, a bar if there is something to measure. */
+function workView(kind, work) {
+  const view = el("div", { class: `work work-${kind}` });
+  const total = Math.max(Number(work?.total) || 0, 0);
   if (total === 0) return view;
-  const done = Math.min(Math.max(Number(reading.done) || 0, 0), total);
-  const policy = reading.step === "policy";
-  const waiting = Object.hasOwn(WAITING_FOR, reading.waiting) ? WAITING_FOR[reading.waiting] : null;
+  const done = Math.min(Math.max(Number(work.done) || 0, 0), total);
+  const texts = WORK[kind];
+  const waiting = Object.hasOwn(WAITING_FOR, work.waiting) ? WAITING_FOR[work.waiting] : null;
   if (total === 1) {
     // Nothing to measure: say what is being done to the one message.
-    const text = waiting ? "A new message to read"
-      : policy ? "Applying your policy to a new message…" : "Reading a new message…";
-    view.append(el("div", { class: "hint", text }));
+    view.append(el("div", { class: "hint", text: waiting ? texts.waiting : texts.one }));
   } else {
     view.append(
-      el("div", { class: "hint", text: `Reading mail: ${done} of ${total}` }),
+      el("div", { class: "hint", text: `${texts.many}: ${done} of ${total}` }),
       el("progress", {
-        id: "reading-progress",
+        id: `${kind}-progress`,
         max: total,
         value: done,
-        "aria-label": "Progress of the local model reading mail",
+        "aria-label": texts.label,
       }));
-    if (policy && !waiting) {
-      view.append(el("div", { class: "hint", text: "Applying your policy…" }));
-    }
   }
   if (waiting) view.append(el("div", { class: "hint", text: waiting }));
   return view;
@@ -199,7 +209,11 @@ function render(status) {
   noteRequestStates(status.change_requests);
   const sync = shownSync(status.sync);
   clear(byId("status-body")).append(
-    accountsView(status, sync), syncView(sync), llmView(status.llm), readingView(status.reading));
+    accountsView(status, sync),
+    syncView(sync),
+    llmView(status.llm),
+    workView("policy", status.policy),
+    workView("reading", status.reading));
   byId("sync-now").disabled = sync?.state === "running";
   renderNotices(status.notices);
   setBadge("badge-coding", status.pending_change_requests);
@@ -214,7 +228,7 @@ async function poll() {
     render(status);
     if (status.sync?.state === "running") interval = SYNCING_INTERVAL;
     else if (status.llm && !status.llm.available) interval = WAITING_INTERVAL;
-    else if (status.reading?.total > 0) interval = READING_INTERVAL;
+    else if (status.reading?.total > 0 || status.policy?.total > 0) interval = READING_INTERVAL;
   } catch (error) {
     failures += 1;
     // A session that has ended does not come back by asking again.

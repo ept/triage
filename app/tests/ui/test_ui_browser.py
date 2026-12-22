@@ -1052,60 +1052,108 @@ def test_where_the_wrapper_opens_windows_the_message_of_an_operation_gets_one(
 
 
 def test_the_status_shows_how_far_the_model_has_got_with_new_mail(ui: Session) -> None:
-    ui.backend.reading.update(done=3, total=12, step="reading")
+    ui.backend.reading.update(done=3, total=12)
     page = ui.open("#chat")
     status = page.locator("#status-body")
-    reading = page.locator("#status-body .reading")
+    reading = page.locator("#status-body .work-reading")
+    policy = page.locator("#status-body .work-policy")
     bar = page.locator("#reading-progress")
-    expect(reading).to_contain_text("Reading mail: 3 of 12")
+    expect(reading).to_have_text("Reading mail: 3 of 12")
     expect(bar).to_be_visible()
     assert bar.evaluate("bar => [bar.value, bar.max]") == [3, 12]
     expect(bar).to_have_attribute("aria-label", "Progress of the local model reading mail")
-    expect(reading).not_to_contain_text("policy")
-    # It comes below the line about the model, whose work it is.
+    expect(policy).to_be_empty()
+    # Both come below the line about the model, whose work they are.
     assert status.evaluate(
-        "body => [...body.children].map((child) => child.className.split(' ')[0])"
-    ) == ["plain-list", "sync", "llm", "reading"]
+        "body => [...body.children].map((child) => child.className.split(' ').pop())"
+    ) == ["accounts", "sync", "ok", "work-policy", "work-reading"]
 
-    # While there is something to read, the status is asked more often than otherwise.
-    ui.backend.reading.update(done=4, step="policy")
-    expect(reading).to_contain_text("Reading mail: 4 of 12", timeout=3500)
-    expect(reading).to_contain_text("Applying your policy…")
+    # The policy is counted on its own. While there is something to do, the status is asked
+    # more often than otherwise.
+    ui.backend.reading.update(done=4)
+    ui.backend.policy_progress.update(done=7, total=30)
+    expect(reading).to_have_text("Reading mail: 4 of 12", timeout=3500)
+    expect(policy).to_have_text("Applying your policy: 7 of 30")
+    applying = page.locator("#policy-progress")
+    assert applying.evaluate("bar => [bar.value, bar.max]") == [7, 30]
+    expect(applying).to_have_attribute("aria-label", "Progress of applying your policy")
 
-    # What it waits for is said in place of what it was doing.
-    ui.backend.reading.update(step=None, waiting="assistant")
-    expect(reading).to_contain_text("Waiting until the assistant is free", timeout=3500)
-    expect(reading).to_contain_text("Reading mail: 4 of 12")
-    expect(reading).not_to_contain_text("Applying")
+    # What it waits for is said below.
+    ui.backend.policy_progress.update(waiting="assistant")
     ui.backend.reading.update(waiting="model")
-    expect(reading).to_contain_text("Waiting for the local model", timeout=3500)
+    expect(policy).to_have_text(
+        "Applying your policy: 7 of 30Waiting until the assistant is free", timeout=3500
+    )
+    expect(reading).to_have_text("Reading mail: 4 of 12Waiting for the local model")
 
     # A single message is nothing to measure: no bar, and what is being done to it.
-    ui.backend.reading.update(done=0, total=1, step="reading", waiting=None)
+    ui.backend.reading.update(done=0, total=1, waiting=None)
+    ui.backend.policy_progress.update(done=0, total=1, waiting=None)
     expect(reading).to_have_text("Reading a new message…", timeout=3500)
-    expect(bar).to_have_count(0)
-    ui.backend.reading.update(step="policy")
-    expect(reading).to_have_text("Applying your policy to a new message…", timeout=3500)
-    ui.backend.reading.update(step=None, waiting="model")
+    expect(policy).to_have_text("Applying your policy to a message…")
+    expect(page.locator("#status-body progress")).to_have_count(0)
+    ui.backend.reading.update(waiting="model")
+    ui.backend.policy_progress.update(waiting="model")
     expect(reading).to_have_text("A new message to readWaiting for the local model", timeout=3500)
+    expect(policy).to_have_text("A message to apply your policy toWaiting for the local model")
 
     # Nothing left: nothing is said.
-    ui.backend.reading.update(done=0, total=0, step=None, waiting=None)
+    ui.backend.reading.update(done=0, total=0, waiting=None)
+    ui.backend.policy_progress.update(done=0, total=0, waiting=None)
     expect(reading).to_be_empty(timeout=3500)
+    expect(policy).to_be_empty()
     ui.assert_clean()
 
 
 def test_a_status_that_says_nonsense_about_reading_shows_none_of_it(ui: Session) -> None:
-    ui.backend.reading.update(done="7<b>", total=20, step="<img src=x>", waiting="constructor")
+    ui.backend.reading.update(done="7<b>", total=20, waiting="constructor")
+    ui.backend.policy_progress.update(done=99, total=20, waiting="<img src=x>")
     page = ui.open("#chat")
-    reading = page.locator("#status-body .reading")
+    reading = page.locator("#status-body .work-reading")
+    policy = page.locator("#status-body .work-policy")
     expect(reading).to_have_text("Reading mail: 0 of 20")
     assert page.locator("#reading-progress").evaluate("bar => [bar.value, bar.max]") == [0, 20]
     # More done than there is, or a total that is no number.
-    ui.backend.reading.update(done=99, total=20, step=None, waiting=None)
-    expect(reading).to_have_text("Reading mail: 20 of 20", timeout=3500)
+    expect(policy).to_have_text("Applying your policy: 20 of 20")
     ui.backend.reading.update(done=1, total="many")
     expect(reading).to_be_empty(timeout=3500)
+    ui.assert_clean()
+
+
+def test_what_went_wrong_with_the_policy_is_among_the_activity(ui: Session) -> None:
+    key = "key-m1"
+    ui.backend.policy_notes.append(
+        {
+            "seq": None, "note": 3, "time": "2026-11-25T10:00:00+00:00", "account": "work",
+            "op": "policy", "summary": "Applying your policy to a message", "messages": 1,
+            "about": {"from": ui.backend.t("Alex Example"), "subject": ui.backend.t("Invoice")},
+            "key": key, "undoable": False, "undone": False,
+            "error": ui.backend.t("No reply was drafted, although the policy asks for one"),
+        }
+    )  # fmt: skip
+    ui.backend.policy_notes.append(
+        ui.backend.policy_notes[0] | {"note": 4, "messages": 0, "key": None}
+    )
+    page = ui.open("#activity")
+    note = page.locator('#activity-list .entry[data-note="3"]')
+    expect(note).to_contain_text("Applying your policy to a message")
+    expect(note).to_contain_text("Alex Example")
+    expect(note).to_contain_text("Failed: No reply was drafted, although the policy asks for one")
+    expect(note).to_have_class(re.compile("has-error"))
+    # Not an operation on a mailbox: nothing to undo, and no number of its own.
+    expect(note.get_by_role("button", name=re.compile("Undo"))).to_have_count(0)
+    assert note.get_attribute("data-seq") is None
+    # The message it is about is shown as any other is.
+    note.get_by_role("button", name="Show the message").click()
+    expect(page.locator("#viewer")).to_be_visible()
+    assert ui.backend.seen("GET", f"/api/messages/{key}")
+    # A note whose message the app no longer has offers none.
+    gone = page.locator('#activity-list .entry[data-note="4"]')
+    expect(gone).to_contain_text("Failed: No reply was drafted")
+    expect(gone.get_by_role("button")).to_have_count(0)
+    # The notes are the newest of the list here, and so at its top.
+    first = page.locator("#activity-list .entry").first
+    assert first.get_attribute("data-note") == "4"
     ui.assert_clean()
 
 

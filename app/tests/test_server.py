@@ -17,10 +17,11 @@ from triage import server
 from triage.agent import AUTOMATIC_TITLE
 from triage.chats import encode_key
 from triage.gateway import Recipient
+from triage.llm import LlmLoadingError
 from triage.server import KEEP_ALIVE_SECONDS, App
 from triage.store import MessageKey
 from triage.testing.fake_gateway import FakeGateway
-from triage.testing.fake_llm import Call, ScriptedLlm
+from triage.testing.fake_llm import Call, Failure, ScriptedLlm
 from triage.testing.samples import ALEX, KIM, make_message, make_pdf
 
 NOW = datetime.now(UTC)
@@ -32,7 +33,7 @@ class Setup:
         self.scripted = ScriptedLlm()
         fake.llm_handler = self.scripted.handler
         web = tmp_path / "web"
-        web.mkdir()
+        web.mkdir(exist_ok=True)
         (web / "index.html").write_text("<!doctype html><title>Email Triage</title>")
         (web / "app.js").write_text("console.log('hi')")
         self.app = App(
@@ -46,8 +47,9 @@ class Setup:
 
     def deliver(self, **kwargs: Any) -> int:
         kwargs.setdefault("date", NOW - timedelta(hours=5))
+        flags = kwargs.pop("flags", ())
         return self.fake.add_message(
-            "work", "INBOX", make_message(**kwargs), internal_date=kwargs["date"]
+            "work", "INBOX", make_message(**kwargs), flags=flags, internal_date=kwargs["date"]
         )
 
     def chat(self, conversation: int, text: str, **more: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -93,7 +95,8 @@ def test_health_status_and_static_files(setup: Setup) -> None:
     }
     assert status["sync"]["state"] == "idle"
     assert status["sync"]["messages_done"] == 2
-    assert status["reading"] == {"done": 0, "total": 0, "step": None, "waiting": None}
+    assert status["reading"] == {"done": 0, "total": 0, "waiting": None}
+    assert status["policy"] == {"done": 0, "total": 0, "waiting": None}
     assert {"account": "work", "folder": "INBOX", "total": 2, "unread": 2} in status["counts"]
     assert status["pending_change_requests"] == 0
     assert status["notices"] == []
@@ -918,66 +921,78 @@ def test_background_threads_sync_and_analyse(tmp_path: Path, fake: FakeGateway) 
         env.app.close()
 
 
-IDLE = {"done": 0, "total": 0, "step": None, "waiting": None}
+IDLE = {"done": 0, "total": 0, "waiting": None}
+DESCRIBED = (
+    '{"summary": "A message.", "category": "work", "needs_reply": false, '
+    '"urgency": "normal", "deadline": null}'
+)
+
+
+def describes(request: Mapping[str, Any]) -> bool:
+    """Whether a request to the model is the one that has it describe a message."""
+    return "summary" in str(request.get("response_format"))
+
+
+def progress(setup: Setup) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the status says of the model's reading, and of the policy."""
+    status = setup.http.get("/api/status").json()
+    return status["reading"], status["policy"]
 
 
 def test_the_status_says_how_far_the_model_has_got_with_new_mail(setup: Setup) -> None:
     setup.http.put("/api/policy", json={"text": "Move invoices to the archive."})
     setup.http.put("/api/settings", json={"apply_policy_automatically": True})
-    seen: list[dict[str, Any]] = []
-
-    def reading() -> dict[str, Any]:
-        found: dict[str, Any] = setup.http.get("/api/status").json()["reading"]
-        return found
+    seen: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     def answer(request: dict[str, Any]) -> str:
-        seen.append(reading())
-        described = "summary" in str(request.get("response_format"))
-        return (
-            '{"summary": "A message.", "category": "work", "needs_reply": false, '
-            '"urgency": "normal", "deadline": null}'
-            if described
-            else "Nothing is to be done to it."
-        )
+        seen.append(progress(setup))
+        return DESCRIBED if describes(request) else "Nothing is to be done to it."
 
     def rule(request: dict[str, Any]) -> dict[str, Any]:
-        seen.append(reading())
+        seen.append(progress(setup))
         return {"applies": True, "rule": "(a rule of the policy)"}
 
     setup.scripted.default = answer
     setup.scripted.rule = rule
-    assert reading() == IDLE
-    assert setup.app.read_new_mail() == 2
-    # Each message is read, and then the policy is applied to it, before the next is read.
-    first = {"done": 0, "total": 2, "waiting": None}
-    second = {"done": 1, "total": 2, "waiting": None}
+    assert progress(setup) == (IDLE, IDLE)
+    assert setup.app.work_on_new_mail() == 4
+    # The policy is applied to the two messages that have arrived, each counted when it is
+    # done with (asked whether a rule applies, then given the tools); then the model reads
+    # them. The two are counted apart.
+    unread = {"done": 0, "total": 2, "waiting": None}
     assert seen == [
-        first | {"step": "reading"},
-        first | {"step": "policy"},
-        first | {"step": "policy"},
-        second | {"step": "reading"},
-        second | {"step": "policy"},
-        second | {"step": "policy"},
+        (unread, {"done": 0, "total": 2, "waiting": None}),
+        (unread, {"done": 0, "total": 2, "waiting": None}),
+        (unread, {"done": 1, "total": 2, "waiting": None}),
+        (unread, {"done": 1, "total": 2, "waiting": None}),
+        ({"done": 0, "total": 2, "waiting": None}, IDLE),
+        ({"done": 1, "total": 2, "waiting": None}, IDLE),
     ]
-    assert reading() == IDLE
-    assert setup.app.read_new_mail() == 0
-    assert reading() == IDLE
+    assert progress(setup) == (IDLE, IDLE)
+    assert setup.app.work_on_new_mail() == 0
+    assert progress(setup) == (IDLE, IDLE)
 
-    # While the assistant is busy with something else, nothing is read, and the status says so.
+    # While the assistant is busy with something else, nothing is done, and the status says
+    # that what has arrived meanwhile waits.
     setup.deliver(sender=ALEX, subject="Another", text="One more.\n")
     setup.deliver(sender=ALEX, subject="And another", text="And one more.\n")
     setup.app.sync.sync_all()
-    setup.app.reading.counted(setup.app.analyser.pending())
     asked = len(setup.scripted.requests)
     with setup.app._agent_lock:
-        assert setup.app.read_new_mail() is None
-        assert reading() == {"done": 0, "total": 2, "step": None, "waiting": "assistant"}
+        assert setup.app.work_on_new_mail() is None
+        assert progress(setup)[1] == {"done": 0, "total": 2, "waiting": "assistant"}
+        # Unless it is busy applying the policy, for the user: then the count is its own.
+        setup.app.agent.policy_in_hand = True
+        setup.app.agent.policy_progress.working()
+        assert setup.app.work_on_new_mail() is None
+        assert progress(setup)[1] == {"done": 0, "total": 2, "waiting": None}
+        setup.app.agent.policy_in_hand = False
     assert len(setup.scripted.requests) == asked
-    # And then it goes on, counting from where it was.
+    # And then it goes on.
     seen.clear()
-    assert setup.app.read_new_mail() == 2
-    assert [s["done"] for s in seen] == [0, 0, 0, 1, 1, 1]
-    assert reading() == IDLE
+    assert setup.app.work_on_new_mail() == 4
+    assert [policy["done"] for _, policy in seen] == [0, 0, 1, 1, 0, 0]
+    assert progress(setup) == (IDLE, IDLE)
 
 
 def test_the_status_says_that_mail_waits_for_a_model_that_is_not_there(
@@ -985,20 +1000,151 @@ def test_the_status_says_that_mail_waits_for_a_model_that_is_not_there(
 ) -> None:
     env = Setup(tmp_path, fake)
     env.scripted.loading = True
+    env.http.put("/api/policy", json={"text": "Move invoices to the archive."})
+    env.http.put("/api/settings", json={"apply_policy_automatically": True})
     env.deliver(sender=ALEX, subject="Question", text="Can you send the report?\n")
     env.deliver(sender=KIM, subject="Another question", text="And the slides?\n")
     env.app.start()
     try:
+        waits = {"done": 0, "total": 2, "waiting": "model"}
         pause = threading.Event()
         for _ in range(100):
-            reading = env.http.get("/api/status").json()["reading"]
-            if reading == {"done": 0, "total": 2, "step": None, "waiting": "model"}:
+            found = progress(env)
+            if found == (waits, waits):
                 break
             pause.wait(0.1)
         else:
-            pytest.fail(f"the status does not say that two messages wait for the model: {reading}")
+            pytest.fail(f"the status does not say that two messages wait for the model: {found}")
+        # Nothing was done to them, so they are still to be dealt with.
+        assert env.app.store.policy_notes() == []
+        assert env.app.store.policy_pending_count() == 2
     finally:
         env.app.close()
+
+
+def test_what_the_policy_is_still_to_be_applied_to_is_taken_up_after_a_restart(
+    tmp_path: Path, fake: FakeGateway
+) -> None:
+    env = Setup(tmp_path, fake)
+    env.http.put("/api/policy", json={"text": "Move invoices to the archive."})
+    env.http.put("/api/settings", json={"apply_policy_automatically": True})
+    env.deliver(sender=ALEX, subject="Invoice 1042", text="Please pay invoice 1042.\n")
+    env.deliver(sender=KIM, subject="Invoice 1043", text="Please pay invoice 1043.\n")
+    env.deliver(sender=KIM, subject="Read already", text="Seen elsewhere.\n", flags=["\\Seen"])
+    assert env.app.sync.sync_all().errors == []
+    # The model is not there, and then the app is shut down.
+    env.scripted.loading = True
+    with pytest.raises(LlmLoadingError):
+        env.app.work_on_new_mail()
+    states = {m.subject: env.app.store.policy_state(m.key) for m in env.app.store.search("")}
+    assert states == {
+        "Invoice 1042": "pending",
+        "Invoice 1043": "pending",
+        "Read already": "passed",
+    }
+    env.app.close()
+
+    # The app as it is started again, on what the one before left: the two messages are
+    # still to be dealt with, although they are not new to it any more.
+    again = Setup(tmp_path, fake)
+    try:
+
+        def model(request: Mapping[str, Any]) -> Any:
+            if describes(request):
+                return DESCRIBED
+            if request["messages"][-1]["role"] == "tool":
+                return "Moved, as the rule about invoices says."
+            handle = re.findall(r"\[(m\d+)\]", request["messages"][-1]["content"])[0]
+            return Call("move_messages", {"ids": [handle], "destination": "archive"})
+
+        again.scripted.default = model
+        assert progress(again) == (IDLE, IDLE)
+        assert again.app.work_on_new_mail() == 5
+        assert len(fake.folder("work", "Archive").messages) == 2
+        assert len(fake.folder("work", "INBOX").messages) == 1
+        assert again.app.store.policy_pending_count() == 0
+        # Once: nothing is asked about them again.
+        asked = len(again.scripted.requests) + len(again.scripted.rule_requests)
+        assert again.app.work_on_new_mail() == 0
+        assert len(again.scripted.requests) + len(again.scripted.rule_requests) == asked
+    finally:
+        again.app.close()
+
+
+def test_a_message_that_the_policy_fails_on_is_noted_in_the_activity_and_done_with(
+    setup: Setup,
+) -> None:
+    setup.http.put("/api/policy", json={"text": "Move invoices to the archive."})
+    setup.http.put("/api/settings", json={"apply_policy_automatically": True})
+    invoice = setup.app.store.search("invoice")[0]
+
+    def model(request: Mapping[str, Any]) -> Any:
+        if describes(request):
+            return DESCRIBED
+        if "Invoice 1042" in str(request["messages"]):
+            return Failure("the server could not read what the model wrote")
+        return "Nothing is to be done to it."
+
+    setup.scripted.default = model
+    assert setup.app.work_on_new_mail() == 4
+    assert setup.app.store.policy_state(invoice.key) == "failed"
+    assert setup.app.store.policy_pending_count() == 0
+
+    # The activity view has it, among what was done to the mailboxes: which message, and
+    # what went wrong. It is the app's own note, so there is nothing to undo.
+    entries = setup.http.get("/api/activity").json()["entries"]
+    (note,) = [e for e in entries if e.get("note") is not None]
+    assert note["seq"] is None
+    assert note["op"] == "policy"
+    assert note["summary"] == "Applying your policy to a message"
+    assert note["about"] == {"from": "Alex Sample", "subject": "Invoice 1042"}
+    assert note["key"] == encode_key(invoice.key)
+    assert note["messages"] == 1
+    assert note["undoable"] is False
+    assert note["error"].startswith("The model failed on this message: ")
+    assert "could not read what the model wrote" in note["error"]
+    # The conversation for what the app does by itself says so too.
+    listed = setup.http.get("/api/conversations").json()["conversations"]
+    automatic = next(c for c in listed if c["title"] == "Automatic actions")
+    items = setup.http.get(f"/api/conversations/{automatic['id']}").json()["items"]
+    assert [(i["role"], i["tool"] and i["tool"]["ok"]) for i in items][-1] == ("tool", False)
+
+    # It is not tried again by itself.
+    asked = len(setup.scripted.requests) + len(setup.scripted.rule_requests)
+    assert setup.app.work_on_new_mail() == 0
+    assert len(setup.scripted.requests) + len(setup.scripted.rule_requests) == asked
+
+    # The button asks for every message of the inbox once more, this one too; what was
+    # noted stays in the list, like everything else that has happened.
+    setup.scripted.default = lambda request: (
+        "Applied."
+        if "one at a time" not in request["messages"][0]["content"]
+        else "Skipped"
+        if request["messages"][-1]["role"] == "tool" or "Invoice" not in str(request["messages"])
+        else Call(
+            "move_messages",
+            {
+                "ids": re.findall(r"\[(m\d+)\]", request["messages"][1]["content"])[:1],
+                "destination": "archive",
+            },
+        )
+    )
+    conversation = setup.http.post("/api/conversations").json()["id"]
+    setup.chat(conversation, "Apply my policy to the messages in my inbox.", apply_policy=True)
+    moved = setup.app.store.search("invoice")[0]
+    assert moved.key.folder == "Archive"
+    assert setup.app.store.policy_state(moved.key) == "done"
+    entries = setup.http.get("/api/activity").json()["entries"]
+    assert [e["op"] for e in entries] == ["policy", "move"]
+    # The note leads to the message where it is now.
+    assert entries[0]["key"] == encode_key(moved.key)
+
+    # A note whose message the app no longer has is still shown, without a message to open.
+    setup.app.store.add_policy_note("work", b"gone", None, "Something went wrong")
+    entries = setup.http.get("/api/activity").json()["entries"]
+    assert [e["op"] for e in entries] == ["policy", "move", "policy"]
+    assert (entries[-1]["key"], entries[-1]["messages"]) == (None, 0)
+    assert entries[-1]["error"] == "Something went wrong"
 
 
 def test_a_link_to_a_message_still_works_after_the_message_was_moved(setup: Setup) -> None:
@@ -1009,7 +1155,7 @@ def test_a_link_to_a_message_still_works_after_the_message_was_moved(setup: Setu
         Call("move_messages", {"ids": ["m1"], "destination": "trash"}),
         "Moved [m1] to the trash, as the rule about newsletters says.",
     ]
-    assert setup.app.apply_policy_to(newsletter) is True
+    assert setup.app.agent.apply_policy(newsletter.key) is True
 
     # Every line of the record is about the message at the place where it arrived.
     conversation = setup.http.get("/api/conversations").json()["conversations"][0]
@@ -1110,34 +1256,60 @@ def test_policy_is_applied_automatically_only_when_switched_on(setup: Setup) -> 
     setup.http.put("/api/policy", json={"text": "Move invoices to the archive."})
     invoice = setup.app.store.search("invoice")[0]
     setup.scripted.default = "No rule applies."
+    store = setup.app.store
 
-    # Off by default: the model is not asked.
-    assert setup.app.apply_policy_to(invoice) is False
-    assert setup.scripted.requests == []
-
+    # Off by default: the model is not asked. The mail that is there is passed over, and
+    # stays so when the box is ticked.
+    assert setup.app.apply_pending_policy() == 0
+    assert setup.scripted.requests == setup.scripted.rule_requests == []
+    assert store.policy_state(invoice.key) == "passed"
     setup.http.put("/api/settings", json={"apply_policy_automatically": True})
+    assert setup.app.apply_pending_policy() == 0
+    assert setup.scripted.requests == setup.scripted.rule_requests == []
+
+    # A message that arrives now is dealt with.
+    setup.deliver(sender=ALEX, subject="Invoice 1043", text="Please pay invoice 1043.\n")
+    setup.app.sync.sync_all()
     setup.scripted.replies += [
         Call("move_messages", {"ids": ["m1"], "destination": "archive"}),
         "Moved, as the rule about invoices says.",
     ]
-    assert setup.app.apply_policy_to(invoice) is True
+    assert setup.app.apply_pending_policy() == 1
     assert len(setup.fake.accounts["work"].folders["Archive"].messages) == 1
+    assert store.policy_state(store.search("invoice 1043")[0].key) == "done"
     listed = setup.http.get("/api/conversations").json()["conversations"]
     assert [c["title"] for c in listed] == ["Automatic actions"]
     activity_entries = setup.http.get("/api/activity").json()["entries"]
     assert activity_entries[0]["summary"] == "Moved 1 message from INBOX to Archive"
 
-    # Mail that is old, already read, or outside the inbox is left alone.
-    asked = len(setup.scripted.requests)
-    old = setup.deliver(sender=ALEX, subject="Old invoice", text="x", date=NOW - timedelta(days=9))
-    del old
+    # Mail that is old or already read when it comes is left alone, and so is mail that
+    # has been dealt with once, wherever it is.
+    asked = len(setup.scripted.requests) + len(setup.scripted.rule_requests)
+    setup.deliver(sender=ALEX, subject="Old invoice", text="x", date=NOW - timedelta(days=9))
+    setup.deliver(sender=ALEX, subject="Read invoice", text="y", flags=["\\Seen"])
     setup.app.sync.sync_all()
-    stale = setup.app.store.search("old invoice")[0]
-    assert setup.app.apply_policy_to(stale) is False
-    archived = setup.app.store.search("invoice 1042")[0]
-    assert archived.key.folder == "Archive"
-    assert setup.app.apply_policy_to(archived) is False
-    assert len(setup.scripted.requests) == asked
+    assert setup.app.apply_pending_policy() == 0
+    assert store.policy_state(store.search("old invoice")[0].key) == "passed"
+    assert store.policy_state(store.search("read invoice")[0].key) == "passed"
+    assert len(setup.scripted.requests) + len(setup.scripted.rule_requests) == asked
+
+    # A message that arrived while the box was ticked, and whose turn comes after it has
+    # been unticked, or after the user has moved it out of the inbox, is passed over.
+    setup.deliver(sender=ALEX, subject="Invoice 1044", text="Please pay invoice 1044.\n")
+    setup.deliver(sender=ALEX, subject="Invoice 1045", text="Please pay invoice 1045.\n")
+    setup.app.sync.sync_all()
+    assert store.policy_note_arrivals(apply=True, since=NOW - timedelta(days=2)) == 2
+    filed = store.search("invoice 1045")[0]
+    setup.app.gateway.move_messages(
+        "work", "INBOX", filed.key.uid_validity, [filed.key.uid], "Archive"
+    )
+    setup.app.sync.sync_all()
+    assert setup.app.apply_pending_policy(limit=1) == 0
+    assert store.policy_state(store.search("invoice 1045")[0].key) == "passed"
+    setup.http.put("/api/settings", json={"apply_policy_automatically": False})
+    assert setup.app.apply_pending_policy() == 0
+    assert store.policy_state(store.search("invoice 1044")[0].key) == "passed"
+    assert len(setup.scripted.requests) + len(setup.scripted.rule_requests) == asked
 
 
 def test_the_text_of_an_attachment_is_served_and_never_the_file(setup: Setup) -> None:

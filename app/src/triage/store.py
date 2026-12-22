@@ -154,6 +154,32 @@ class StoredMessage(MessageSummary):
 
 
 @dataclass(frozen=True, slots=True)
+class PolicyMark:
+    """A message that the policy is still to be applied to."""
+
+    account: str
+    content_hash: bytes
+    asked: Literal["arrival", "user"]
+    """Who wanted it: the message by arriving, or the user."""
+    message: MessageSummary
+    """Where the message is now: in an inbox if it is in one."""
+    in_inbox: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyNote:
+    """What went wrong when the policy was applied to a message."""
+
+    id: int
+    time: datetime
+    account: str
+    content_hash: bytes
+    sender: str
+    subject: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
 class Analysis:
     analyser: str
     result: Mapping[str, Any]
@@ -321,6 +347,46 @@ CREATE TABLE IF NOT EXISTS kept (
     until   INTEGER NOT NULL
 )
 """
+# What the app keeps about each message and the user's policy: whether the policy is still
+# to be applied to it ('pending'), has been ('done'), was tried and failed ('failed'), or
+# is not to be applied ('passed': the message was there before the app looked, or was not
+# new when it came, or the user stopped a run). ``asked`` says who wanted it applied: the
+# arrival of the message ('arrival') or the user ('user'). Keyed by content, like the
+# analysis, so that the mark stays with a message that is moved.
+#
+# Not migrations either, for the reason given above: an older version of the app that
+# runs on this database again does not know these tables, and does not mind them.
+_POLICY_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS policy_marks (
+        account      TEXT NOT NULL,
+        content_hash BLOB NOT NULL,
+        state        TEXT NOT NULL,
+        asked        TEXT NOT NULL,
+        updated_at   INTEGER NOT NULL,
+        PRIMARY KEY (account, content_hash)
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS policy_marks_by_state ON policy_marks (state)
+    """,
+    # What went wrong when the policy was applied to a message, for the user to read. With
+    # the sender and the subject as they were, so that it can be shown when the message
+    # has gone.
+    """
+    CREATE TABLE IF NOT EXISTS policy_notes (
+        id           INTEGER PRIMARY KEY,
+        time         REAL NOT NULL,     -- seconds since the epoch, with their fraction
+        account      TEXT NOT NULL,
+        content_hash BLOB NOT NULL,
+        sender       TEXT NOT NULL,
+        subject      TEXT NOT NULL,
+        text         TEXT NOT NULL
+    )
+    """,
+)
+#: How many notes about the policy are kept.
+POLICY_NOTES_KEPT = 200
 RAW_MIGRATIONS: tuple[Migration, ...] = (_raw_v1,)
 
 
@@ -493,6 +559,7 @@ class Store:
         self._closed = False
         _migrate(self._index(), INDEX_MIGRATIONS, "index")
         self._index().execute(_KEPT_TABLE)
+        self._create_policy_tables()
         _migrate(self._raw(), RAW_MIGRATIONS, "raw message")
 
     # -- connections ---------------------------------------------------------------------
@@ -684,6 +751,8 @@ class Store:
             )
             db.execute("DELETE FROM folders WHERE account = ?", (account,))
             db.execute("DELETE FROM analysis WHERE account = ?", (account,))
+            db.execute("DELETE FROM policy_marks WHERE account = ?", (account,))
+            db.execute("DELETE FROM policy_notes WHERE account = ?", (account,))
 
     # -- writing messages ----------------------------------------------------------------
 
@@ -1363,6 +1432,252 @@ class Store:
         )
         return int(row[0])
 
+    # -- the policy, message by message ---------------------------------------------------
+
+    def _create_policy_tables(self) -> None:
+        """Create the tables about the policy, and mark what was dealt with before they were.
+
+        Before there were marks, the policy was applied to a message when the model had
+        read it. So an inbox message that has been read by the model has had its turn, and
+        gets a mark that says so; otherwise the first look at the inbox would take every
+        recent unread message for a new one, and a rule that drafts a reply would draft a
+        second one.
+        """
+        with self._write(self._index()) as db:
+            fresh = (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_marks'"
+                ).fetchone()
+                is None
+            )
+            for statement in _POLICY_TABLES:
+                db.execute(statement)
+            if fresh:
+                db.execute(
+                    "INSERT OR IGNORE INTO policy_marks "
+                    "(account, content_hash, state, asked, updated_at) "
+                    "SELECT f.account, m.content_hash, 'passed', 'arrival', ? "
+                    "FROM messages m JOIN folders f ON f.id = m.folder_id "
+                    "JOIN analysis a "
+                    "ON a.account = f.account AND a.content_hash = m.content_hash "
+                    "WHERE f.role = 'inbox'",
+                    (int(time.time()),),
+                )
+
+    def policy_note_arrivals(self, *, apply: bool, since: datetime) -> int:
+        """Give every inbox message that has no mark yet one, and say how many are to be
+        dealt with.
+
+        A message is new, and the policy to be applied to it, if it is unread and arrived
+        after ``since``, and if ``apply`` says that the user wants the policy applied to new
+        mail. Every other message is passed over, for good: ticking the box later, or
+        marking a message as unread, does not set the model loose on mail that was already
+        there. Marks whose message is gone from the cache are removed.
+        """
+        now = int(time.time())
+        with self._write(self._index()) as db:
+            db.execute(
+                "DELETE FROM policy_marks WHERE state = 'pending' AND NOT EXISTS ("
+                "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id "
+                "WHERE f.account = policy_marks.account "
+                "AND m.content_hash = policy_marks.content_hash)"
+            )
+            unmarked = (
+                "INSERT OR IGNORE INTO policy_marks "
+                "(account, content_hash, state, asked, updated_at) "
+                "SELECT f.account, m.content_hash, ?, 'arrival', ? "
+                "FROM messages m JOIN folders f ON f.id = m.folder_id "
+                "WHERE f.role = 'inbox' AND NOT EXISTS ("
+                "SELECT 1 FROM policy_marks p "
+                "WHERE p.account = f.account AND p.content_hash = m.content_hash)"
+            )
+            new = 0
+            if apply:
+                new = db.execute(
+                    unmarked + " AND m.seen = 0 AND m.internal_date >= ?",
+                    ("pending", now, _epoch(since)),
+                ).rowcount
+            db.execute(unmarked, ("passed", now))
+        return max(new, 0)
+
+    def _content(self, db: sqlite3.Connection, key: MessageKey) -> bytes | None:
+        row = db.execute(
+            "SELECT m.content_hash FROM messages m JOIN folders f ON f.id = m.folder_id "
+            "WHERE f.account = ? AND f.name = ? AND f.uid_validity = ? AND m.uid = ?",
+            (key.account, key.folder, key.uid_validity, key.uid),
+        ).fetchone()
+        return None if row is None else bytes(row[0])
+
+    def content_hash(self, key: MessageKey) -> bytes | None:
+        """What the marks know a message by: it stays the same when the message is moved."""
+        return self._content(self._index(), key)
+
+    def policy_ask(self, keys: Iterable[MessageKey]) -> int:
+        """The user wants the policy applied to these messages, whatever was done before.
+
+        Returns how many of them there are in the cache.
+        """
+        now = int(time.time())
+        asked = 0
+        with self._write(self._index()) as db:
+            for key in keys:
+                digest = self._content(db, key)
+                if digest is None:
+                    continue
+                db.execute(
+                    "INSERT OR REPLACE INTO policy_marks "
+                    "(account, content_hash, state, asked, updated_at) "
+                    "VALUES (?, ?, 'pending', 'user', ?)",
+                    (key.account, digest, now),
+                )
+                asked += 1
+        return asked
+
+    def policy_pass_over(self, keys: Iterable[MessageKey]) -> None:
+        """The policy is not to be applied to these messages after all, as far as it has
+        not been yet: the user stopped what they had asked for."""
+        with self._write(self._index()) as db:
+            for key in keys:
+                digest = self._content(db, key)
+                if digest is not None:
+                    db.execute(
+                        "UPDATE policy_marks SET state = 'passed', updated_at = ? "
+                        "WHERE account = ? AND content_hash = ? AND state = 'pending'",
+                        (int(time.time()), key.account, digest),
+                    )
+
+    def policy_finish(
+        self,
+        account: str,
+        content_hash: bytes,
+        state: Literal["started", "done", "failed", "passed"],
+    ) -> None:
+        """Record how far applying the policy to a message has got.
+
+        'started' is recorded before anything is done to the message: a mark that is
+        found in that state later belongs to a message that was being dealt with when the
+        app or the model stopped, and to which something may have been done already.
+        """
+        with self._write(self._index()) as db:
+            db.execute(
+                "INSERT INTO policy_marks (account, content_hash, state, asked, updated_at) "
+                "VALUES (?, ?, ?, 'user', ?) ON CONFLICT (account, content_hash) "
+                "DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
+                (account, content_hash, state, int(time.time())),
+            )
+
+    def policy_state(self, key: MessageKey) -> str | None:
+        """The mark of a message: pending, started, done, failed or passed; None if it
+        has none."""
+        db = self._index()
+        digest = self._content(db, key)
+        if digest is None:
+            return None
+        row = db.execute(
+            "SELECT state FROM policy_marks WHERE account = ? AND content_hash = ?",
+            (key.account, digest),
+        ).fetchone()
+        return None if row is None else str(row[0])
+
+    def policy_interrupted(self) -> list[tuple[str, bytes]]:
+        """The messages that were being dealt with when the app or the model stopped."""
+        rows = self._index().execute(
+            "SELECT account, content_hash FROM policy_marks WHERE state = 'started'"
+        )
+        return [(str(row[0]), bytes(row[1])) for row in rows]
+
+    _PENDING = (
+        "FROM policy_marks p JOIN folders f ON f.account = p.account "
+        "JOIN messages m ON m.folder_id = f.id AND m.content_hash = p.content_hash "
+        "WHERE p.state = 'pending' "
+    )
+
+    def policy_pending(self, limit: int = 20) -> list[PolicyMark]:
+        """Messages that the policy is still to be applied to, the newest first."""
+        rows = self._index().execute(
+            f"SELECT p.account, p.content_hash, p.asked, f.role, {_SUMMARY_COLUMNS} "
+            f"{self._PENDING} ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
+            # A message in several folders comes several times; rarely more than twice.
+            (max(0, limit) * 3 + 10,),
+        )
+        marks: dict[tuple[str, bytes], PolicyMark] = {}
+        for row in rows:
+            account, digest, in_inbox = str(row[0]), bytes(row[1]), row[3] == "inbox"
+            known = marks.get((account, digest))
+            # A message that is in several folders is dealt with where the inbox has it.
+            if known is None or (in_inbox and not known.in_inbox):
+                if known is None and len(marks) >= max(0, limit):
+                    continue
+                marks[(account, digest)] = PolicyMark(
+                    account, digest, row[2], _summary(row[4:]), in_inbox
+                )
+        return list(marks.values())
+
+    def policy_pending_count(self) -> int:
+        """How many messages the policy is still to be applied to, with the one in hand."""
+        row = (
+            self._index()
+            .execute(
+                "SELECT count(*) FROM (SELECT 1 FROM policy_marks p "
+                "JOIN folders f ON f.account = p.account "
+                "JOIN messages m ON m.folder_id = f.id AND m.content_hash = p.content_hash "
+                "WHERE p.state IN ('pending', 'started') GROUP BY p.account, p.content_hash)"
+            )
+            .fetchone()
+        )
+        return int(row[0])
+
+    def add_policy_note(
+        self, account: str, content_hash: bytes, message: MessageSummary | None, text: str
+    ) -> None:
+        """Keep, for the user to read, what went wrong when the policy was applied to a message."""
+        sender = message.from_[0] if message is not None and message.from_ else None
+        with self._write(self._index()) as db:
+            db.execute(
+                "INSERT INTO policy_notes (time, account, content_hash, sender, subject, text) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    # To the fraction of a second: the note is put in order with what
+                    # was done to the message a moment before.
+                    time.time(),
+                    account,
+                    content_hash,
+                    clean_text((sender.name or sender.address) if sender else ""),
+                    clean_text(message.subject if message is not None else ""),
+                    clean_text(text),
+                ),
+            )
+            db.execute(
+                "DELETE FROM policy_notes WHERE id <= (SELECT max(id) FROM policy_notes) - ?",
+                (POLICY_NOTES_KEPT,),
+            )
+
+    def policy_notes(self) -> list[PolicyNote]:
+        """The notes about the policy, the oldest first."""
+        rows = self._index().execute(
+            "SELECT id, time, account, content_hash, sender, subject, text "
+            "FROM policy_notes ORDER BY id"
+        )
+        return [
+            PolicyNote(r[0], datetime.fromtimestamp(r[1], UTC), r[2], bytes(r[3]), r[4], r[5], r[6])
+            for r in rows
+        ]
+
+    def find_content(self, account: str, content_hash: bytes) -> MessageSummary | None:
+        """Where a message with this content is now, if the cache has it: in an inbox first."""
+        row = (
+            self._index()
+            .execute(
+                f"SELECT {_SUMMARY_COLUMNS} FROM messages m "  # noqa: S608
+                "JOIN folders f ON f.id = m.folder_id "
+                "WHERE f.account = ? AND m.content_hash = ? "
+                "ORDER BY f.role = 'inbox' DESC, m.id DESC LIMIT 1",
+                (account, content_hash),
+            )
+            .fetchone()
+        )
+        return None if row is None else _summary(row)
+
     # -- housekeeping --------------------------------------------------------------------
 
     def check_consistency(self) -> tuple[int, int]:
@@ -1396,5 +1711,11 @@ class Store:
                     "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id "
                     "WHERE f.account = analysis.account "
                     "AND m.content_hash = analysis.content_hash)"
+                )
+                index.execute(
+                    "DELETE FROM policy_marks WHERE NOT EXISTS ("
+                    "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id "
+                    "WHERE f.account = policy_marks.account "
+                    "AND m.content_hash = policy_marks.content_hash)"
                 )
             return removed, len(garbage)

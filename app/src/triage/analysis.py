@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,6 +20,7 @@ from typing import Any
 from triage.agent import neutralise
 from triage.llm import LlmClient, LlmError
 from triage.mime import split_quoted
+from triage.progress import Progress
 from triage.store import MessageSummary, Store
 
 ANALYSER = "v1"
@@ -101,70 +101,6 @@ def _parse_json(text: str) -> object:
     return None
 
 
-class Progress:
-    """How far the model has got with the mail that it has not read yet, for the interface.
-
-    Counted in messages, over one stretch of work: from when there is something to read
-    until nothing is left. A message counts as done once the model has described it and,
-    where the policy is applied to new mail, once that has been done to it as well.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._done = 0
-        self._remaining = 0
-        self._step: str | None = None
-        self._waiting: str | None = None
-
-    def counted(self, remaining: int) -> None:
-        """The cache has been asked how many messages are left."""
-        with self._lock:
-            self._remaining = max(0, remaining)
-            self._step = self._waiting = None
-            if self._remaining == 0:
-                self._done = 0
-
-    def reading(self) -> None:
-        """The model is being asked to describe a message."""
-        self._now("reading")
-
-    def applying_policy(self) -> None:
-        """The policy is being applied to the message that was just described."""
-        self._now("policy")
-
-    def _now(self, step: str) -> None:
-        with self._lock:
-            # A message that arrived after the count is one more to do.
-            self._remaining = max(self._remaining, 1)
-            self._step, self._waiting = step, None
-
-    def dealt_with(self) -> None:
-        """A message is done with, whatever came of it."""
-        with self._lock:
-            self._done += 1
-            self._remaining = max(0, self._remaining - 1)
-            self._step = None
-            if self._remaining == 0:
-                self._done = 0  # what comes next is a new stretch
-
-    def waiting(self, reason: str) -> None:
-        """Nothing moves: the model is not there ("model"), or the assistant is busy with
-        something else ("assistant")."""
-        with self._lock:
-            self._step, self._waiting = None, reason
-
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            if self._remaining == 0:
-                return {"done": 0, "total": 0, "step": None, "waiting": None}
-            return {
-                "done": self._done,
-                "total": self._done + self._remaining,
-                "step": self._step,
-                "waiting": self._waiting,
-            }
-
-
 class Analyser:
     def __init__(
         self,
@@ -222,9 +158,9 @@ class Analyser:
         """Analyse up to ``limit`` messages that have not been looked at, newest first.
 
         Returns the number of messages dealt with, and calls ``on_analysed`` for each one that
-        the model has described, before the next is looked at. Raises :class:`LlmError` if the
-        model is unavailable, so that the caller can wait before trying again. ``progress``
-        is told of each message that the model is asked about, and when it is done with.
+        the model has described. Raises :class:`LlmError` if the model is unavailable, so that
+        the caller can wait before trying again. ``progress`` is told of each message that
+        the model is asked about, and when it is done with.
         """
         skipped_folders = {
             (f.account, f.name) for f in self.store.folders() if f.role in SKIPPED_ROLES
@@ -241,7 +177,7 @@ class Analyser:
                 done += 1
                 continue
             if progress is not None:
-                progress.reading()
+                progress.working()
             try:
                 result = self.analyse(summary)
             except LlmError as exc:

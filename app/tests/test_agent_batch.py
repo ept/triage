@@ -12,8 +12,9 @@ import pytest
 from test_agent import Setup, kinds
 
 from triage import agent as agent_module
-from triage.agent import OUT_OF_STEPS, REPEATED, STOPPED, WRAP_UP, fit_context
+from triage.agent import INTERRUPTED, OUT_OF_STEPS, REPEATED, STOPPED, WRAP_UP, fit_context
 from triage.gateway import GatewayClient
+from triage.llm import LlmUnavailableError
 from triage.store import Store
 from triage.testing.fake_gateway import ApiError, FakeGateway
 from triage.testing.fake_llm import Call, Failure, Reply
@@ -1435,3 +1436,175 @@ def test_old_tool_results_make_room() -> None:
     assert len(messages[2]["content"]) == 1000, "the original is left alone"
     # If even that is not enough, everything that can go, goes.
     assert [len(m["content"]) for m in fit_context(messages, 10)] == [100, 8, 48, 48, 48]
+
+
+# ----- what the policy has been applied to, message by message
+
+
+def states(setup: Setup) -> dict[str, str | None]:
+    """The mark of every message, by its subject."""
+    return {m.subject: setup.store.policy_state(m.key) for m in setup.store.search("", limit=50)}
+
+
+def test_the_button_marks_every_message_and_settles_each_as_it_goes(setup: Setup) -> None:
+    setup.policy.save(POLICY, author="user")
+    assert set(states(setup).values()) == {None}
+    # One has been dealt with before: the button asks for it again all the same.
+    earlier = setup.store.search("Minutes 3")[0]
+    digest = setup.store.content_hash(earlier.key)
+    assert digest is not None
+    setup.store.policy_finish("work", digest, "done")
+    model = Model(setup, "The minutes are in the trash.")
+    seen: list[tuple[dict[str, Any], bool, int]] = []
+
+    def watched(messages: list[dict[str, Any]]) -> Reply:
+        if len(messages) == 2:
+            pending = setup.store.policy_pending_count()
+            snapshot = setup.agent.policy_progress.snapshot()
+            seen.append((snapshot, setup.agent.policy_in_hand, pending))
+        return by_policy(messages)
+
+    model.one = watched  # type: ignore[method-assign]
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == "Applied the policy: went through 8 messages: acted on 5, left 3 alone"
+
+    # Every message of the inbox was marked at the start, and each mark was settled when
+    # the message had had its turn; the count that the status shows goes along.
+    assert [s["total"] for s, _, _ in seen] == [8] * 8
+    assert [s["done"] for s, _, _ in seen] == list(range(8))
+    assert [pending for _, _, pending in seen] == [8 - n for n in range(8)]
+    assert all(in_hand for _, in_hand, _ in seen)
+    assert set(states(setup).values()) == {"done"}
+    assert setup.agent.policy_progress.snapshot() == {"done": 0, "total": 0, "waiting": None}
+    assert setup.agent.policy_in_hand is False
+    assert setup.store.policy_notes() == []
+
+
+def test_a_run_that_the_user_stops_leaves_nothing_to_be_done_behind_their_back(
+    setup: Setup,
+) -> None:
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "Stopped.")
+
+    def stop_after_the_first(messages: list[dict[str, Any]]) -> Reply:
+        if messages[-1]["role"] == "tool":
+            setup.agent.stop()
+        return by_policy(messages)
+
+    model.one = stop_after_the_first  # type: ignore[method-assign]
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events).endswith(", then stopped")
+    after = states(setup)
+    assert sorted(after.values(), key=str).count("pending") == 0
+    assert "done" in after.values()
+    assert "passed" in after.values()
+    assert setup.store.policy_pending_count() == 0
+    assert setup.agent.policy_progress.snapshot()["total"] == 0
+
+
+def test_a_run_that_ends_with_the_app_is_taken_up_again_message_by_message(setup: Setup) -> None:
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "The minutes are in the trash.")
+    model.one = by_policy  # type: ignore[method-assign]
+    run = setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True)
+    # The app goes away when two messages have been deleted.
+    for _event in run:
+        if len(setup.fake.folder("work", "Trash").messages) == 2:
+            break
+    run.close()
+    assert setup.agent.policy_in_hand is False
+    left = [subject for subject, state in states(setup).items() if state == "pending"]
+    assert 0 < len(left) < 8
+    assert setup.store.policy_pending_count() == len(left)
+
+    # What is left is known by its marks, the newest first, and is dealt with one at a time
+    # in the conversation for what the app does by itself: asked for by the user, so what
+    # is arranged does not wait for the policy to be applied to new mail.
+    automatic = setup.chats.find_or_create("Automatic actions")
+
+    def alone(request: Mapping[str, Any]) -> Reply:
+        # The model as it is asked about one message when nobody is there.
+        messages = request["messages"]
+        if messages[-1]["role"] == "tool":
+            return "Deleted: the policy says to delete minutes."
+        shown = messages[-1]["content"]
+        if "Minutes" not in shown:
+            return "No rule applies."
+        handle = re.search(r"\[(m\d+)\]", shown).group(1)  # type: ignore[union-attr]
+        return Call("move_messages", {"ids": [handle], "destination": "trash"})
+
+    setup.scripted.default = alone
+    for mark in setup.store.policy_pending(limit=50):
+        assert mark.asked == "user"
+        assert mark.in_inbox
+        outcome = setup.agent.carry_out_policy(mark.message.key, arrived=False)
+        assert outcome.problems == []
+    assert setup.store.policy_pending_count() == 0
+    assert len(setup.fake.folder("work", "Trash").messages) == 5
+    assert set(states(setup).values()) == {"done"}
+    notices = [i.text for i in setup.chats.items(automatic.id) if i.role == "notice"]
+    assert notices
+    assert all(text.startswith("Message: Minutes") for text in notices)
+
+
+def test_a_message_that_the_policy_failed_on_is_noted_and_not_tried_again(setup: Setup) -> None:
+    setup.policy.save(POLICY, author="user")
+    model = Model(setup, "Most of the minutes are in the trash.")
+
+    def failing(messages: list[dict[str, Any]]) -> Reply:
+        if "Minutes 2" in messages[1]["content"]:
+            return Failure("the server could not read what the model wrote")
+        return by_policy(messages)
+
+    model.one = failing  # type: ignore[method-assign]
+    events = list(setup.agent.reply(setup.conversation, "Apply it.", apply_policy=True))
+    assert total(events) == (
+        "Applied the policy: went through 8 messages: acted on 4, left 3 alone, failed on 1"
+    )
+    after = states(setup)
+    assert after.pop("Minutes 2") == "failed"
+    assert set(after.values()) == {"done"}
+    assert setup.store.policy_pending_count() == 0
+    (note,) = setup.store.policy_notes()
+    assert (note.account, note.subject) == ("work", "Minutes 2")
+    assert note.text.startswith("The model failed on this message: ")
+    assert "could not read what the model wrote" in note.text
+    assert setup.store.find_content(note.account, note.content_hash) is not None
+
+
+def test_a_message_that_was_being_dealt_with_when_the_app_stopped_is_noted(setup: Setup) -> None:
+    setup.policy.save(POLICY, author="user")
+    minutes = setup.store.search("Minutes 4")[0]
+    setup.store.policy_ask([minutes.key])
+
+    # The model's server goes away after the first question, when the model has the tools.
+    def gone(request: Mapping[str, Any]) -> Reply:
+        setup.scripted.loading = True
+        return Call("move_messages", {"ids": ["m1"], "destination": "trash"})
+
+    setup.scripted.default = gone
+    with pytest.raises(LlmUnavailableError):
+        setup.agent.carry_out_policy(minutes.key, arrived=False)
+    assert len(setup.fake.folder("work", "Trash").messages) == 1, "it was moved, and then..."
+    moved = setup.store.search("Minutes 4")[0]
+    assert moved.key.folder == "Trash"
+    assert setup.store.policy_state(moved.key) == "started"
+    assert setup.store.policy_pending() == [], "not one to try again as if nothing had been"
+
+    # When the app is next free, the mark is settled, and the user is told.
+    setup.scripted.loading = False
+    assert setup.agent.policy_interrupted() == 1
+    assert setup.store.policy_state(moved.key) == "failed"
+    (note,) = setup.store.policy_notes()
+    assert note.subject == "Minutes 4"
+    assert note.text == INTERRUPTED
+    assert setup.agent.policy_interrupted() == 0
+
+    # A model that is not there for the first question has done nothing: the message waits.
+    other = setup.store.search("Minutes 0")[0]
+    setup.store.policy_ask([other.key])
+    setup.scripted.loading = True
+    with pytest.raises(LlmUnavailableError):
+        setup.agent.carry_out_policy(other.key, arrived=False)
+    assert setup.store.policy_state(other.key) == "pending"
+    assert len(setup.store.policy_notes()) == 1

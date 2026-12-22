@@ -66,6 +66,7 @@ from triage.llm import (
 )
 from triage.mime import attachment_content, split_quoted
 from triage.policy import PolicyError, PolicyStore
+from triage.progress import Progress
 from triage.reply import ReplyStyle, attribution_line, style_of_account, time_zone, with_quote
 from triage.store import MessageKey, MessageSummary, StaleFolderError, Store, StoredMessage
 from triage.sync import SyncConfig, months_before
@@ -85,6 +86,9 @@ MAX_SEARCH_RESULTS = 20
 # when it stopped after a hundred and told the model which were left, the model carried on
 # with the hundred that it had been given the ids of, and the rest were never looked at.
 BATCH_CANDIDATES = 300
+#: The same where the policy is applied: the user asks for all of the inbox then, and every
+#: message is marked as dealt with or not, so what is not reached in one go is not lost.
+POLICY_CANDIDATES = 5000
 BATCH_SCREEN_SIZE = 20
 BATCH_SCREEN_MIN = 5
 BATCH_STEPS = 4
@@ -733,6 +737,25 @@ REPLY_MISSING = (
 #: What the user is told if there is none after that either.
 NO_REPLY = "No reply was drafted, although the policy seems to ask for one for a message like this"
 
+#: What the user is told about a message that was being dealt with under the policy when
+#: the app or the model stopped. It is not tried again by itself: a rule that drafts a reply
+#: would draft a second one.
+INTERRUPTED = (
+    "Applying the policy to this message was interrupted, because the app or the model "
+    "stopped. Something may have been done to the message already, so it was not tried "
+    "again. Look at the message, or apply the policy to the inbox once more"
+)
+
+
+class Applied(NamedTuple):
+    """What came of applying the policy to one message."""
+
+    done: list[str]
+    """What was done to the message or arranged for it, a line each."""
+    problems: list[str]
+    """What went wrong, a line each. The user is told of these in the Activity view."""
+
+
 SCREEN_PROMPT = """\
 You help to pick messages out of a list. You are given a description of the messages that are \
 wanted, and a list of messages, one per line, each starting with its id in square brackets. \
@@ -1117,6 +1140,10 @@ class Agent:
         self._time_zone = time_zone or (lambda: "")
         self._reply_styles: dict[str, tuple[datetime, ReplyStyle | None]] = {}
         self._stop = threading.Event()
+        #: How far the policy has got with the messages that it is still to be applied to.
+        self.policy_progress = Progress()
+        #: The policy is being applied to messages for the user, in a conversation.
+        self.policy_in_hand = False
         # Where the messages are now that the tools have moved, by where they were. Where
         # only one message may be acted on, that message is still the one after its move.
         self._went: dict[MessageKey, MessageKey] = {}
@@ -1204,37 +1231,115 @@ class Agent:
             )
         except LlmError as exc:
             yield AgentEvent("error", {"message": f"The model failed: {exc}"})
+        finally:
+            self.policy_in_hand = False
         yield AgentEvent("done", {})
 
+    # -- the policy, message by message
+
+    def policy_counted(self) -> None:
+        """Count anew how many messages the policy is still to be applied to."""
+        self.policy_progress.counted(self.store.policy_pending_count())
+
+    def policy_started(self, key: MessageKey) -> None:
+        """Something is about to be done to this message under the policy.
+
+        Recorded before the model is given any tool. If the app or the model stops before
+        :meth:`policy_settled` is reached, the mark stays as it is, and says that the message
+        may have been dealt with in part (see :meth:`policy_interrupted`).
+        """
+        digest = self.store.content_hash(key)
+        if digest is not None:
+            self.store.policy_finish(key.account, digest, "started")
+
+    def policy_settled(
+        self, message: MessageSummary, content_hash: bytes | None, problems: Sequence[str]
+    ) -> None:
+        """The policy has been applied to a message, or has failed to be.
+
+        Either way the message is done with: it is not tried again until the user asks for
+        that. What went wrong is kept for the Activity view. ``content_hash`` is what the
+        message was known by before anything was done to it, since it may have been moved.
+        """
+        if content_hash is not None:
+            account = message.key.account
+            self.store.policy_finish(account, content_hash, "failed" if problems else "done")
+            if problems:
+                text = "; ".join(dict.fromkeys(p.rstrip(". ") for p in problems))
+                self.store.add_policy_note(account, content_hash, message, text)
+        self.policy_progress.dealt_with()
+
+    def policy_interrupted(self) -> int:
+        """Settle the messages that were being dealt with when the app or the model stopped.
+
+        Only to be called when nothing is being dealt with at that moment. Returns how many
+        there were.
+        """
+        interrupted = self.store.policy_interrupted()
+        for account, digest in interrupted:
+            message = self.store.find_content(account, digest)
+            self.store.policy_finish(account, digest, "failed")
+            self.store.add_policy_note(account, digest, message, INTERRUPTED)
+        return len(interrupted)
+
     def apply_policy(self, key: MessageKey) -> bool:
-        """Apply the user's policy to a newly arrived message, without the user being there.
+        """Apply the user's policy to a message: see :meth:`carry_out_policy`.
+
+        Returns whether anything was done or arranged.
+        """
+        return bool(self.carry_out_policy(key).done)
+
+    def carry_out_policy(self, key: MessageKey, *, arrived: bool = True) -> Applied:
+        """Apply the user's policy to a message, without the user being there.
+
+        ``arrived`` says that the message is dealt with because it is new; otherwise the
+        user asked for the policy to be applied to it, and the app is getting to it only now.
 
         What was done is recorded in a conversation of its own. If the model finds that no rule
-        applies, nothing is recorded. Returns whether anything was done or arranged. Raises
-        :class:`LlmError` if the model is unavailable.
+        applies, nothing is recorded. What comes of it is noted with the message
+        (:meth:`policy_settled`), failure included: a model that fails on the message is no
+        reason to try it again. Raises :class:`LlmUnavailableError` if the model is not
+        there; if nothing had been done to the message by then, it is left to be tried again.
         """
         message = self.store.get_message(key)
         policy = self.policy.text().strip()
-        if message is None or not policy:
-            return False
+        if message is None:
+            return Applied([], [])
+        self.policy_progress.working()
+        if not policy:
+            self.policy_settled(message, message.content_hash, [])
+            return Applied([], [])
         self._stop.clear()
         accounts = self._accounts()
         conversation = self.chats.find_or_create(AUTOMATIC_TITLE)
         handle = self.chats.handle_for(conversation.id, key)
-        context = _Context(self, conversation.id, "", accounts, only=key)
+        origin: later.Origin = "policy" if arrived else "chat"
+        context = _Context(self, conversation.id, "", accounts, only=key, origin=origin)
         shown = context.tool_read_message({"id": handle})
         about = f"The message is [{handle}]:\n{shown.content}"
         # As for mail that is already there (see ``_Context._work_on``): whether a rule
         # applies is asked first, without any tool; then the model acts; and if it has
         # arranged nothing by then, it is asked what the policy says is to happen later.
         readable = bool(message.attachments) and self.texts is not None
-        rule = context._rule_for(about, files=readable)
+        done: list[str] = []
+        problems: list[str] = []
+        try:
+            rule = context._rule_for(about, files=readable)
+        except LlmUnavailableError:
+            raise  # nothing has been done to the message: it waits for the model
+        except LlmError as exc:
+            problems.append(f"The model failed on this message: {exc}")
+            self.policy_settled(message, message.content_hash, problems)
+            return Applied(done, problems)
         if rule is None:
-            return False
+            self.policy_settled(message, message.content_hash, [])
+            return Applied([], [])
+        self.policy_started(key)
         first = self.chats.add_item(
             conversation.id,
             "notice",
-            f"New message: {_one_line(message.subject, 80) or '(no subject)'}",
+            ("New message: " if arrived else "Message: ")
+            + (_one_line(message.subject, 80) or "(no subject)"),
             messages=shown.cards,
             llm={
                 "as_user": f"A new message has arrived: [{handle}]\n{shown.content}"
@@ -1246,9 +1351,8 @@ class Agent:
             tools=self._offered(AUTOMATIC_TOOL_NAMES),
             first_item=first.id,
             only=key,
+            origin=origin,
         )
-        done: list[str] = []
-        problems: list[str] = []
         used: dict[str, bool] = {}
 
         def act(mode: _Mode) -> None:
@@ -1319,12 +1423,23 @@ class Agent:
                         tool={"name": "do_later", "summary": problem, "ok": False},
                         messages=shown.cards,
                     )
-        finally:
-            # What the policy asks for and the app could not arrange is worth knowing too.
-            if not done and not problems:
-                # Nothing happened: do not fill the record with "no rule applies".
-                self.chats.delete_items_from(conversation.id, first.id)
-        return bool(done)
+        except LlmUnavailableError:
+            raise  # the mark says that the message was begun (``policy_interrupted``)
+        except LlmError as exc:
+            problem = f"The model failed on this message: {exc}"
+            problems.append(problem)
+            self.chats.add_item(
+                conversation.id,
+                "tool",
+                tool={"name": "apply_policy", "summary": problem, "ok": False},
+                messages=shown.cards,
+            )
+        # What the policy asks for and the app could not arrange is worth knowing too.
+        if not done and not problems:
+            # Nothing happened: do not fill the record with "no rule applies".
+            self.chats.delete_items_from(conversation.id, first.id)
+        self.policy_settled(message, message.content_hash, problems)
+        return Applied(done, problems)
 
     def drafted_just_now(self, key: MessageKey, *, note: bool = False) -> bool:
         """Whether a draft reply to this message was written in the last few minutes.
@@ -2499,9 +2614,10 @@ class _Context:
             # internship, the user's model added a word to look for, and the job went
             # through the three messages that had it, of seven that were meant.
             _, options = self._search_options(arguments)
-            found = self.store.search("", limit=BATCH_CANDIDATES + 1, **options)
-            more = len(found) > BATCH_CANDIDATES
-            candidates = found[:BATCH_CANDIDATES]
+            most = POLICY_CANDIDATES if by_policy else BATCH_CANDIDATES
+            found = self.store.search("", limit=most + 1, **options)
+            more = len(found) > most
+            candidates = found[:most]
         if not candidates:
             return Outcome(
                 "No messages were found to go through.", "Went through messages: none found"
@@ -2511,6 +2627,15 @@ class _Context:
         if matching and len(candidates) > BATCH_SCREEN_MIN:
             selected = yield from self._screen(candidates, matching)
 
+        agent = self.agent
+        if by_policy:
+            # The user wants the policy applied to these, whatever was done to them before.
+            # Each is marked, and the mark is settled when the message has had its turn; if
+            # the app stops before the end, it goes on with the rest when it runs again.
+            self.store.policy_ask(message.key for message in selected)
+            agent.policy_counted()
+            agent.policy_in_hand = True
+
         lines: list[str] = []
         unlisted = 0
         acted = skipped = failed = 0
@@ -2519,12 +2644,19 @@ class _Context:
         for index, message in enumerate(selected, start=1):
             if self.agent.stopping:
                 stopped = True
+                if by_policy:
+                    # Stopped by the user: the rest is not to be done behind their back.
+                    self.store.policy_pass_over(m.key for m in selected[index - 1 :])
+                    agent.policy_counted()
                 break
             yield AgentEvent(
                 "progress",
                 {"text": f"Message {index} of {len(selected)}: {_one_line(message.subject, 60)}"},
             )
             handle = self._handle(message)
+            digest = self.store.content_hash(message.key) if by_policy else None
+            if by_policy:
+                agent.policy_progress.working()
             try:
                 done, problems, said = self._work_on(
                     message, matching, instruction, allowed, by_policy=by_policy
@@ -2537,11 +2669,17 @@ class _Context:
                 # One message that the model cannot deal with does not end the run; a
                 # model that fails at every message does.
                 model_failures += 1
-                if model_failures >= MODEL_FAILURES_IN_A_ROW:
-                    raise
                 done, problems, said = [], [f"The model failed on this message: {exc}"], ""
+                if model_failures >= MODEL_FAILURES_IN_A_ROW:
+                    if by_policy:
+                        agent.policy_settled(message, digest, problems)
+                        self.store.policy_pass_over(m.key for m in selected[index:])
+                        agent.policy_counted()
+                    raise
             else:
                 model_failures = 0
+            if by_policy:
+                agent.policy_settled(message, digest, problems)
             if not done and not problems:
                 skipped += 1
                 continue
@@ -2709,6 +2847,9 @@ class _Context:
         rule = self._rule_for(about) if by_policy else None
         if by_policy and rule is None:
             return [], [], ""
+        if by_policy:
+            # From here on something may be done to the message (see ``policy_started``).
+            agent.policy_started(message.key)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": mode.system},
             {"role": "user", "content": about + (f"\n\n{POLICY_APPLIES}" if by_policy else "")},

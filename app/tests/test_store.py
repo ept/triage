@@ -804,6 +804,163 @@ def test_remove_account(filled: Store) -> None:
     index.close()
 
 
+def fresh(store: Store, uid: int, subject: str, **more: object) -> MessageKey:
+    """A message in the inbox of "work"."""
+    raw = make_message(sender=ALEX, subject=subject, text=f"About {subject}.\n", date=T0)
+    store.add_messages("work", "INBOX", VALIDITY, [new(uid, raw, **more)])  # type: ignore[arg-type]
+    return key(uid)
+
+
+def test_marks_say_which_messages_the_policy_is_still_to_be_applied_to(store: Store) -> None:
+    for folder, role in (("INBOX", "inbox"), ("Archive", "archive")):
+        store.upsert_folder("work", folder, role=role, delimiter="/")
+        store.reset_folder("work", folder, VALIDITY)
+    now = T0 + timedelta(hours=1)
+    since = now - timedelta(days=2)
+    new_one = fresh(store, 1, "New")
+    read = fresh(store, 2, "Read already", flags=("\\Seen",))
+    old = fresh(store, 3, "Old", when=T0 - timedelta(days=5))
+    assert store.policy_state(new_one) is None
+
+    # Not wanted: everything that is there is passed over, and stays so.
+    assert store.policy_note_arrivals(apply=False, since=since) == 0
+    assert [store.policy_state(k) for k in (new_one, read, old)] == ["passed"] * 3
+    assert store.policy_note_arrivals(apply=True, since=since) == 0
+    assert store.policy_pending() == []
+
+    # Wanted: what comes now is to be dealt with, if it is unread and new.
+    second = fresh(store, 4, "Second", when=T0 + timedelta(minutes=5))
+    third = fresh(store, 5, "Third", when=T0 + timedelta(minutes=10))
+    fresh(store, 6, "Read elsewhere", flags=("\\Seen",))
+    fresh(store, 7, "Late", when=T0 - timedelta(days=5))
+    assert store.policy_note_arrivals(apply=True, since=since) == 2
+    assert store.policy_note_arrivals(apply=True, since=since) == 0, "each is noted once"
+    pending = store.policy_pending()
+    assert [(m.message.subject, m.asked, m.in_inbox) for m in pending] == [
+        ("Third", "arrival", True),
+        ("Second", "arrival", True),
+    ]
+    assert store.policy_pending_count() == 2
+    assert [m.message.subject for m in store.policy_pending(limit=1)] == ["Third"]
+
+    # The mark stays with a message that is moved, and says how far things have got.
+    digest = store.content_hash(third)
+    assert digest is not None
+    store.policy_finish("work", digest, "started")
+    moved = store.move_messages("work", "INBOX", VALIDITY, {5: 50}, "Archive", VALIDITY)
+    assert moved
+    there = key(50, "Archive")
+    assert store.policy_state(there) == "started"
+    assert store.policy_interrupted() == [("work", digest)]
+    assert [m.message.subject for m in store.policy_pending()] == ["Second"]
+    assert store.policy_pending_count() == 2, "with the one in hand"
+    store.policy_finish("work", digest, "done")
+    assert store.policy_state(there) == "done"
+    assert store.policy_interrupted() == []
+    assert store.policy_pending_count() == 1
+    found = store.find_content("work", digest)
+    assert found is not None
+    assert found.key == there
+
+    # The user asks for it again, whatever was done before; and can stop what they asked.
+    assert store.policy_ask([there, read, key(99)]) == 2
+    asked = store.policy_pending()
+    assert {(m.message.subject, m.asked, m.in_inbox) for m in asked} == {
+        ("Third", "user", False),
+        ("Read already", "user", True),
+        ("Second", "arrival", True),
+    }
+    store.policy_pass_over([there, key(99)])
+    assert store.policy_state(there) == "passed"
+    assert store.policy_state(read) == "pending"
+    store.policy_pass_over([second])
+    assert store.policy_state(second) == "passed"
+
+    # A mark whose message is gone from the cache does not wait for ever.
+    store.remove_messages("work", "INBOX", VALIDITY, [2])
+    assert store.policy_pending() == []
+    assert store.policy_pending_count() == 0
+    store.policy_note_arrivals(apply=True, since=since)
+    index = sqlite3.connect(store.cache_dir / INDEX_FILE)
+    assert index.execute(
+        "SELECT count(*) FROM policy_marks WHERE state = 'pending'"
+    ).fetchone() == (0,)
+    index.close()
+
+
+def test_notes_about_the_policy_are_kept_and_not_without_end(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.upsert_folder("work", "INBOX", role="inbox", delimiter="/")
+    store.reset_folder("work", "INBOX", VALIDITY)
+    summary = store.get_summary(fresh(store, 1, "Invoice"))
+    digest = store.content_hash(key(1))
+    assert summary is not None
+    assert digest is not None
+    store.add_policy_note("work", digest, summary, "No reply was drafted")
+    (note,) = store.policy_notes()
+    assert (note.account, note.content_hash) == ("work", digest)
+    assert (note.sender, note.subject, note.text) == (
+        "Alex Sample",
+        "Invoice",
+        "No reply was drafted",
+    )
+    assert abs(note.time.timestamp() - datetime.now(UTC).timestamp()) < 60
+    # Of a message that is gone, there is nothing but the text.
+    store.add_policy_note("work", b"gone", None, "Interrupted")
+    assert [(n.sender, n.subject) for n in store.policy_notes()] == [
+        ("Alex Sample", "Invoice"),
+        ("", ""),
+    ]
+    monkeypatch.setattr("triage.store.POLICY_NOTES_KEPT", 3)
+    for number in range(5):
+        store.add_policy_note("work", digest, summary, f"Problem {number}")
+    assert [n.text for n in store.policy_notes()] == ["Problem 2", "Problem 3", "Problem 4"]
+    # They go with the account.
+    store.policy_ask([key(1)])
+    store.remove_account("work")
+    assert store.policy_notes() == []
+    assert store.policy_pending_count() == 0
+
+
+def test_mail_that_was_dealt_with_before_there_were_marks_is_not_taken_for_new(
+    tmp_path: Path,
+) -> None:
+    """The version of the app before this one applied the policy to a message when the
+    model had read it, and kept no record of it. Its cache has no marks; started on it,
+    this version must not take the unread mail of the last days for new, or a rule that
+    drafts a reply drafts a second one."""
+    now = T0 + timedelta(hours=1)
+    cache = Store(tmp_path / "cache")
+    cache.upsert_folder("work", "INBOX", role="inbox", delimiter="/")
+    cache.reset_folder("work", "INBOX", VALIDITY)
+    dealt_with = fresh(cache, 1, "Read by the model")
+    waiting = fresh(cache, 2, "Not read by the model yet")
+    cache.set_analysis(dealt_with, "v1", {"summary": "A message."})
+    cache.close()
+    # As the older version left it: without the tables.
+    index = sqlite3.connect(tmp_path / "cache" / INDEX_FILE)
+    index.execute("DROP TABLE policy_marks")
+    index.execute("DROP TABLE policy_notes")
+    index.commit()
+    index.close()
+
+    cache = Store(tmp_path / "cache")
+    try:
+        assert cache.policy_state(dealt_with) == "passed"
+        assert cache.policy_state(waiting) is None
+        assert cache.policy_note_arrivals(apply=True, since=now - timedelta(days=2)) == 1
+        assert [m.message.subject for m in cache.policy_pending()] == ["Not read by the model yet"]
+    finally:
+        cache.close()
+    # Opened again, nothing is marked anew.
+    cache = Store(tmp_path / "cache")
+    try:
+        assert cache.policy_state(waiting) == "pending"
+    finally:
+        cache.close()
+
+
 def test_check_consistency_repairs_both_directions(filled: Store) -> None:
     assert filled.check_consistency() == (0, 0)
     filled.set_analysis(key(2), "v1", {"x": 1})

@@ -97,8 +97,12 @@ class StubBackend:
         self.sync_running = False
         # A check for mail that has nothing to fetch (yet), as most are.
         self.sync_checking = False
-        #: What the status says of the model reading mail.
-        self.reading: dict[str, Any] = {"done": 0, "total": 0, "step": None, "waiting": None}
+        #: What the status says of the model reading mail, and of the policy being applied.
+        self.reading: dict[str, Any] = {"done": 0, "total": 0, "waiting": None}
+        self.policy_progress: dict[str, Any] = {"done": 0, "total": 0, "waiting": None}
+        #: What went wrong when the policy was applied to a message: the app's own notes,
+        #: which the activity view shows among the operations.
+        self.policy_notes: list[dict[str, Any]] = []
         self.llm: dict[str, Any] = {
             "available": True, "loading": False, "model": t("stub-model"), "error": None,
         }  # fmt: skip
@@ -400,6 +404,7 @@ class StubBackend:
             "sync": sync,
             "llm": dict(self.llm),
             "reading": dict(self.reading),
+            "policy": dict(self.policy_progress),
             "counts": [
                 {"account": "work", "folder": "INBOX", "total": 240, "unread": 12},
                 {"account": "work", "folder": "Archive", "total": 31, "unread": 0},
@@ -663,7 +668,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"messages": list(b.cards.values())})
             case ("GET", ["api", "activity"]):
                 after = int(query.get("after", 0))
-                entries = [e for e in b.activity if e["seq"] > after]
+                entries = [e for e in b.activity if e["seq"] > after] + b.policy_notes
                 # As the app: what it could not name at first, it names when asked again.
                 more = bool(b.activity_about_later)
                 self._json({"entries": entries, "last_seq": b.activity[-1]["seq"], "more": more})

@@ -6,7 +6,7 @@ import { api } from "./api.js";
 import { byId, clear, el } from "./dom.js";
 import { formatTime } from "./format.js";
 import { wrapperOpensWindows } from "./links.js";
-import { messageCard, openActivityMessage } from "./message.js";
+import { messageCard, openActivityMessage, openMessage } from "./message.js";
 import { attempt } from "./shared.js";
 
 /** What the list of an operation's messages says about those that could not be found. */
@@ -45,6 +45,18 @@ function aboutLine(entry) {
 function affectedMessages(entry) {
   const count = entry.messages || 0;
   if (!(count > 0)) return [null, null];
+  if (entry.note != null) {
+    // A note of the app's own, about one message that it names: shown where a message is
+    // shown, in a window of its own or at the side.
+    if (typeof entry.key !== "string") return [null, null];
+    const show = el("button", {
+      type: "button",
+      class: "link-button entry-show",
+      text: "Show the message",
+      on: { click: () => openMessage(entry.key) },
+    });
+    return [show, null];
+  }
   const what = entry.op === "draft" ? "the draft" : count === 1 ? "the message" : `the ${count} messages`;
   if (count === 1 && wrapperOpensWindows()) {
     const show = el("button", {
@@ -111,7 +123,10 @@ function entryView(entry) {
     });
     actions.append(button);
   }
-  return el("li", { class: `entry${entry.error ? " has-error" : ""}`, dataset: { seq: entry.seq } },
+  // What went wrong when the policy was applied to a message is a note of the app's, not an
+  // operation on a mailbox: it has no number of its own.
+  const dataset = entry.note != null ? { note: entry.note } : { seq: entry.seq };
+  return el("li", { class: `entry${entry.error ? " has-error" : ""}`, dataset },
     el("div", { class: "entry-main" },
       el("span", { class: "entry-summary", text: entry.summary || entry.op || "" }),
       actions),
@@ -188,7 +203,7 @@ async function fillIn(load, round) {
     if (load !== filling) return;
     more = result.more === true;
     for (const entry of result.entries || []) {
-      if (!entry.about) continue;
+      if (!entry.about || entry.note != null) continue;
       const item = byId("activity-list").querySelector(`.entry[data-seq="${Number(entry.seq)}"]`);
       if (item && !item.querySelector(".entry-about")) {
         item.querySelector(".entry-main").after(aboutLine(entry));
